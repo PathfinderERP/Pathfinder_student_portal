@@ -451,6 +451,7 @@ const StudentDashboard = () => {
             items.splice(6, 0, {
                 name: 'Chapter Tests',
                 icon: FileText,
+                newTag: true,
                 subItems: [
                     { name: 'Take Test', icon: FileText },
                     { name: 'Chapter Results', icon: Target }
@@ -478,6 +479,7 @@ const StudentDashboard = () => {
             : item.name === 'Attendance' && pendingFeedbackCount > 0 
                 ? pendingFeedbackCount 
                 : undefined,
+        newTag: item.newTag || false,
         subItems: item.subItems?.map(sub => ({
             label: sub.name,
             icon: sub.icon,
