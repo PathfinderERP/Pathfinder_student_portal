@@ -77,6 +77,21 @@ class QuestionViewSet(viewsets.ModelViewSet):
                     queryset = queryset.filter(**{f"{field.split('__')[0]}__isnull": True})
                 elif param == 'is_wrong':
                     queryset = queryset.filter(is_wrong=val.lower() == 'true')
+                elif param == 'class_level':
+                    # Allow questions explicitly tagged for this class OR general questions without class restriction
+                    queryset = queryset.filter(Q(class_level=val) | Q(class_level__isnull=True))
+                elif param == 'target_exam':
+                    # Support dual stream (JEE+NEET) and questions without specific target exam restriction
+                    from master_data.models import TargetExam
+                    te_obj = TargetExam.objects.filter(pk=val).first()
+                    te_name = te_obj.name if te_obj else ''
+                    if 'JEE' in te_name.upper() and 'NEET' in te_name.upper():
+                        dual_ids = list(TargetExam.objects.filter(
+                            Q(name__icontains='NEET') | Q(name__icontains='JEE')
+                        ).values_list('pk', flat=True))
+                        queryset = queryset.filter(Q(target_exam__id__in=dual_ids) | Q(target_exam__id=val) | Q(target_exam__isnull=True))
+                    else:
+                        queryset = queryset.filter(Q(target_exam__id=val) | Q(target_exam__isnull=True))
                 else:
                     queryset = queryset.filter(**{field: val})
 
@@ -170,9 +185,18 @@ class QuestionViewSet(viewsets.ModelViewSet):
         if subject_id:
             qs = qs.filter(subject__id=subject_id)
         if class_level:
-            qs = qs.filter(class_level=class_level)
+            qs = qs.filter(Q(class_level=class_level) | Q(class_level__isnull=True))
         if target_exam:
-            qs = qs.filter(target_exam__id=target_exam)
+            from master_data.models import TargetExam
+            te_obj = TargetExam.objects.filter(pk=target_exam).first()
+            te_name = te_obj.name if te_obj else ''
+            if 'JEE' in te_name.upper() and 'NEET' in te_name.upper():
+                dual_ids = list(TargetExam.objects.filter(
+                    Q(name__icontains='NEET') | Q(name__icontains='JEE')
+                ).values_list('pk', flat=True))
+                qs = qs.filter(Q(target_exam__id__in=dual_ids) | Q(target_exam__id=target_exam) | Q(target_exam__isnull=True))
+            else:
+                qs = qs.filter(Q(target_exam__id=target_exam) | Q(target_exam__isnull=True))
         if exam_type_name:
             qs = qs.filter(exam_type__name__iexact=exam_type_name)
 

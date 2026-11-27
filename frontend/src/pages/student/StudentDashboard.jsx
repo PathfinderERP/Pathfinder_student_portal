@@ -394,12 +394,17 @@ const StudentDashboard = () => {
             d?.studentEmail?.toLowerCase() === user?.username?.toLowerCase()
         ) || detailsList[0] || {};
 
-        // Fallback for class name
+        // Fallback for class name: try studentData, then user profile
         let derivedClass = studentData?.class?.name;
         if (!derivedClass) {
             const examSchema = studentData?.student?.examSchema || [];
             const fallback = examSchema.find(ex => ex.class && ex.class !== 'ALL CLASS');
             if (fallback) derivedClass = fallback.class;
+        }
+        if (!derivedClass && user?.class_level_name) {
+            derivedClass = user.class_level_name;
+        } else if (!derivedClass && user?.class_level) {
+            derivedClass = String(user.class_level);
         }
 
         return {
@@ -573,8 +578,8 @@ const StudentDashboard = () => {
             case 'Mindmap':
                 return <StudyMaterials cache={studyMaterialsCache} setCache={setStudyMaterialsCache} studentClass={classNameValue} initialType="MIND_MAP" />;
             case 'Study Materials':
-                // Default to Video Content if parent is clicked
-                return <StudyMaterials cache={studyMaterialsCache} setCache={setStudyMaterialsCache} studentClass={classNameValue} initialType="VIDEO" />;
+                // Default to Notes & PDFs (STUDY_MATERIAL) so curriculum materials are immediately visible
+                return <StudyMaterials cache={studyMaterialsCache} setCache={setStudyMaterialsCache} studentClass={classNameValue} initialType="STUDY_MATERIAL" />;
             case 'Scholarlab':
                 return <Scholarlab isDarkMode={isDarkMode} studentClass={classNameValue} cache={scholarlabCache} setCache={setScholarlabCache} />;
             case 'Advanced Analytics':

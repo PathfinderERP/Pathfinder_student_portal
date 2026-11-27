@@ -401,37 +401,57 @@ class StudentSectionFilterMixin:
 
         # 2. Class Level Filtering
         if hasattr(queryset.model, 'class_levels') or hasattr(queryset.model, 'class_level'):
-            class_q = Q()
-            
-            if hasattr(queryset.model, 'class_levels'):
-                class_q |= Q(class_levels__isnull=True)
-            if hasattr(queryset.model, 'class_level'):
-                class_q |= Q(class_level__isnull=True)
-                
             if hasattr(user, 'class_level') and user.class_level:
+                match_class_q = Q()
                 if hasattr(queryset.model, 'class_levels'):
-                    class_q |= Q(class_levels=user.class_level)
+                    match_class_q |= Q(class_levels=user.class_level)
                 if hasattr(queryset.model, 'class_level'):
-                    class_q |= Q(class_level=user.class_level)
-                    
-            filter_q &= class_q
+                    match_class_q |= Q(class_level=user.class_level)
+
+                # An item is untargeted across classes ONLY if it has NEITHER class_level nor class_levels set
+                untargeted_class_q = Q()
+                if hasattr(queryset.model, 'class_level') and hasattr(queryset.model, 'class_levels'):
+                    untargeted_class_q = Q(class_level__isnull=True, class_levels__isnull=True)
+                elif hasattr(queryset.model, 'class_level'):
+                    untargeted_class_q = Q(class_level__isnull=True)
+                elif hasattr(queryset.model, 'class_levels'):
+                    untargeted_class_q = Q(class_levels__isnull=True)
+
+                filter_q &= (match_class_q | untargeted_class_q)
 
         # 3. Target Exam Filtering
         if hasattr(queryset.model, 'target_exams') or hasattr(queryset.model, 'target_exam'):
-            te_q = Q()
-            # Default: visible if no target exam is set
-            if hasattr(queryset.model, 'target_exams'):
-                te_q |= Q(target_exams__isnull=True)
-            if hasattr(queryset.model, 'target_exam'):
-                te_q |= Q(target_exam__isnull=True)
+            te_obj = getattr(user, 'target_exam', None)
+            te_name = getattr(te_obj, 'name', '') or getattr(user, 'exam_tag_name', '') or ''
             
-            if hasattr(user, 'target_exam') and user.target_exam:
+            target_exams_to_match = []
+            if te_obj:
+                target_exams_to_match.append(te_obj)
+            
+            # If student has a dual exam tag (e.g. JEE+NEET), include all related NEET and JEE target exams
+            if 'JEE' in te_name.upper() and 'NEET' in te_name.upper():
+                dual_tes = list(TargetExam.objects.filter(
+                    Q(name__icontains='NEET') | Q(name__icontains='JEE')
+                ))
+                target_exams_to_match = list({t.id: t for t in (target_exams_to_match + dual_tes)}.values())
+            
+            if target_exams_to_match:
+                match_te_q = Q()
                 if hasattr(queryset.model, 'target_exams'):
-                    te_q |= Q(target_exams=user.target_exam)
+                    match_te_q |= Q(target_exams__in=target_exams_to_match)
                 if hasattr(queryset.model, 'target_exam'):
-                    te_q |= Q(target_exam=user.target_exam)
-            
-            filter_q &= te_q
+                    match_te_q |= Q(target_exam__in=target_exams_to_match)
+
+                # An item is untargeted across exams ONLY if it has NEITHER target_exam nor target_exams set
+                untargeted_te_q = Q()
+                if hasattr(queryset.model, 'target_exam') and hasattr(queryset.model, 'target_exams'):
+                    untargeted_te_q = Q(target_exam__isnull=True, target_exams__isnull=True)
+                elif hasattr(queryset.model, 'target_exam'):
+                    untargeted_te_q = Q(target_exam__isnull=True)
+                elif hasattr(queryset.model, 'target_exams'):
+                    untargeted_te_q = Q(target_exams__isnull=True)
+
+                filter_q &= (match_te_q | untargeted_te_q)
 
         return queryset.filter(filter_q).distinct()
 

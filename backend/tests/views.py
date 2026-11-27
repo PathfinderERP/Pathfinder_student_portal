@@ -668,14 +668,26 @@ class TestViewSet(viewsets.ModelViewSet):
             if user.target_exam:
                 target_match |= Q(target_exams=user.target_exam)
             
+            # If student is enrolled in a dual course (JEE+NEET), include all NEET and JEE exams
+            te_name = getattr(user.target_exam, 'name', '') or getattr(user, 'exam_tag_name', '') or ''
+            if 'JEE' in te_name.upper() and 'NEET' in te_name.upper():
+                from master_data.models import TargetExam
+                dual_te_ids = list(TargetExam.objects.filter(
+                    Q(name__icontains='NEET') | Q(name__icontains='JEE')
+                ).values_list('pk', flat=True))
+                if dual_te_ids:
+                    target_match |= Q(target_exams__in=dual_te_ids)
+            
             exam_instance_names = getattr(user, 'exam_instance_names', "")
             if exam_instance_names and isinstance(exam_instance_names, str):
                 from master_data.models import TargetExam
                 exam_instances = [x.strip() for x in exam_instance_names.split(',') if x.strip()]
-                # Exact case-insensitive match for each instance
+                # Exact match or case-insensitive match for each instance
                 instance_qs = TargetExam.objects.none()
                 for inst in exam_instances:
-                    instance_qs |= TargetExam.objects.filter(Q(name__iexact=inst) | Q(name=inst))
+                    instance_qs |= TargetExam.objects.filter(Q(name=inst) | Q(name__iexact=inst))
+                    if 'JEE' in inst.upper() and 'NEET' in inst.upper():
+                        instance_qs |= TargetExam.objects.filter(Q(name__icontains='NEET') | Q(name__icontains='JEE'))
                 
                 matching_te_ids = list(instance_qs.values_list('pk', flat=True))
                 if matching_te_ids:

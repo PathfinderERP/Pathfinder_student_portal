@@ -155,7 +155,9 @@ const StudyPlanner = ({ isDarkMode, studentData }) => {
             let mappedExam = "";
             if (tagName) {
                 const upperTag = tagName.toUpperCase();
-                if (upperTag.includes('NEET')) {
+                if (upperTag.includes('NEET') && (upperTag.includes('JEE') || upperTag.includes('ENGG'))) {
+                    mappedExam = 'JEE+NEET';
+                } else if (upperTag.includes('NEET')) {
                     mappedExam = 'NEET';
                 } else if (upperTag.includes('JEE')) {
                     mappedExam = 'JEE';
@@ -245,11 +247,14 @@ const StudyPlanner = ({ isDarkMode, studentData }) => {
         }
     }, [studentData]);
 
-    const isMedical = profile.targetExam === 'NEET' || profile.classLevel.includes('Med');
+    const isBoth = profile.targetExam === 'JEE+NEET' || (profile.targetExam?.toUpperCase().includes('JEE') && profile.targetExam?.toUpperCase().includes('NEET'));
+    const isMedical = !isBoth && (profile.targetExam === 'NEET' || profile.classLevel.includes('Med'));
 
-    const examQuestions = isMedical
-        ? [{ subject: 'Physics' }, { subject: 'Chemistry' }, { subject: 'Biology' }]
-        : [{ subject: 'Physics' }, { subject: 'Chemistry' }, { subject: 'Mathematics' }];
+    const examQuestions = isBoth
+        ? [{ subject: 'Physics' }, { subject: 'Chemistry' }, { subject: 'Mathematics' }, { subject: 'Biology' }]
+        : isMedical
+            ? [{ subject: 'Physics' }, { subject: 'Chemistry' }, { subject: 'Biology' }]
+            : [{ subject: 'Physics' }, { subject: 'Chemistry' }, { subject: 'Mathematics' }];
 
     const [tests, setTests] = useState([]);
     const [loadingTests, setLoadingTests] = useState(false);

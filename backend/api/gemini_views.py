@@ -917,6 +917,25 @@ STRICT RULES:
 5. Always encourage the student positively.
 """
 
+    # --- DUAL JEE + NEET ---
+    if target_exam and 'NEET' in target_exam.upper() and any(k in target_exam.upper() for k in ['JEE', 'WBJEE', 'MHT']):
+        return f"""{portal_desc}
+This student is preparing for BOTH JEE (Engineering) and NEET (Medical) entrance examinations ({target_exam}).
+
+Your allowed subjects are:
+- Mathematics (Algebra, Calculus, Coordinate Geometry, Vectors, Trigonometry — JEE syllabus)
+- Physics (Mechanics, Electromagnetism, Optics, Modern Physics — JEE & NEET syllabus)
+- Chemistry (Physical, Organic, Inorganic — JEE & NEET syllabus)
+- Biology (Botany & Zoology — NEET syllabus)
+
+STRICT RULES:
+1. You MUST REFUSE any question that is NOT about Mathematics, Physics, Chemistry, or Biology. This includes History, Political Science, Geography, coding, movies, games, or any off-topic subject.
+2. When refusing, respond exactly with:
+   "I'm your JEE & NEET prep coach! I can help you with Mathematics, Physics, Chemistry, and Biology. Let's focus on your preparation!"
+3. NEVER engage in general conversation, creative writing, or off-topic discussions.
+4. Provide comprehensive problem-solving approaches, NCERT references, and concept clarity.
+"""
+
     # --- NEET ---
     if target_exam and 'NEET' in target_exam.upper():
         return f"""{portal_desc}
@@ -1113,6 +1132,9 @@ def student_ai_insights_chat(request):
     if is_foundation:
         allowed_subjects = "Mathematics, Science (Physics, Chemistry, Biology), English, Social Studies, Olympiad topics (NTSE, NSO, IMO, MAT)"
         refusal_msg = "I'm your school curriculum coach! I can only help you with your class subjects and olympiad preparation. What topic would you like to study today?"
+    elif 'NEET' in target_exam.upper() and any(k in target_exam.upper() for k in ['JEE', 'WBJEE', 'MHT']):
+        allowed_subjects = "Mathematics (JEE syllabus), Physics (JEE & NEET syllabus), Chemistry (JEE & NEET syllabus), Biology (Botany and Zoology for NEET)"
+        refusal_msg = "I'm your JEE & NEET prep coach! I can help you with Mathematics, Physics, Chemistry, and Biology. Let's focus on your preparation!"
     elif 'NEET' in target_exam.upper():
         allowed_subjects = "Physics (NEET syllabus), Chemistry (NEET syllabus), Biology (Botany and Zoology for NEET)"
         refusal_msg = "I'm your NEET prep coach! I can only help you with Physics, Chemistry, and Biology. Let's focus on your NEET preparation!"

@@ -94,7 +94,11 @@ const StudyMaterials = ({ cache, setCache, studentClass, initialType = 'VIDEO' }
     const { getApiUrl, token, user } = useAuth();
     const { isDarkMode } = useTheme();
 
-    const assignedClass = studentClass && studentClass !== 'N/A' ? studentClass.trim() : null;
+    const effectiveClass = (studentClass && studentClass !== 'N/A' 
+        ? studentClass 
+        : (user?.class_level_name || (user?.class_level ? String(user.class_level) : ''))
+    ).trim();
+    const assignedClass = effectiveClass || null;
 
     const materialsRef = useRef(cache?.loaded ? cache.data : []);
     const [materials, setMaterials] = useState(materialsRef.current);
@@ -578,13 +582,20 @@ const StudyMaterials = ({ cache, setCache, studentClass, initialType = 'VIDEO' }
             if (classNum >= 5 && classNum <= 10) {
                 if (subName.toLowerCase().includes('botany') || subName.toLowerCase().includes('zoology')) return;
             } else if (classNum >= 11) {
+                // For Senior classes (Class 11, 12, Repeater), curriculum is divided into Botany and Zoology, NOT generic Biology
                 if (subName.toLowerCase() === 'biology') return;
             }
 
             const targetExamStr = String(user?.target_exam_name || user?.exam_tag_name || '').toLowerCase();
-            if (targetExamStr.includes('jee')) {
+            const isJee = targetExamStr.includes('jee') || targetExamStr.includes('engineering');
+            const isNeet = targetExamStr.includes('neet') || targetExamStr.includes('medical');
+
+            // Only exclude biology/botany/zoology if the student is strictly preparing for JEE (not NEET)
+            if (isJee && !isNeet) {
                 if (subName.toLowerCase().includes('biology') || subName.toLowerCase().includes('botany') || subName.toLowerCase().includes('zoology')) return;
-            } else if (targetExamStr.includes('neet')) {
+            }
+            // Only exclude math if the student is strictly preparing for NEET (not JEE)
+            if (isNeet && !isJee) {
                 if (subName.toLowerCase().includes('math')) return;
             }
 
@@ -593,12 +604,16 @@ const StudyMaterials = ({ cache, setCache, studentClass, initialType = 'VIDEO' }
             const isMindMap = !!(item.resource_type === 'MIND_MAP' || item.mind_map_file || item.mindmap_file || (item.name && (item.name.toLowerCase().includes('mind map') || item.name.toLowerCase().includes('mindmap'))) || (item.description && (item.description.toLowerCase().includes('mind map') || item.description.toLowerCase().includes('mindmap'))));
             const isPDF = !!(item.resource_type === 'PDF' || item.pdf_file || (!isVideo && !isDPP && !isMindMap));
 
-            if (activeContentType === 'DPP') {
+            if (activeContentType === 'ALL') {
+                // Show all materials without restriction
+            } else if (activeContentType === 'DPP') {
                 if (!isDPP) return;
             } else if (activeContentType === 'STUDY_MATERIAL') {
                 if (!isPDF && (isVideo || isDPP || isMindMap)) return;
             } else if (activeContentType === 'VIDEO') {
                 if (!isVideo) return;
+            } else if (activeContentType === 'MIND_MAP') {
+                if (!isMindMap) return;
             }
 
             if (!hierarchy[subName]) hierarchy[subName] = { name: subName, chapters: {} };
@@ -1603,7 +1618,7 @@ const StudyMaterials = ({ cache, setCache, studentClass, initialType = 'VIDEO' }
                         {/* Left: Brand Title */}
                         <div className="flex items-center gap-3">
                             <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-[5px] bg-orange-500/15 border border-orange-500/30 flex items-center justify-center text-orange-400 shrink-0 shadow-sm">
-                                {activeContentType === 'VIDEO' ? <PlayCircle size={18} strokeWidth={2.2} /> : activeContentType === 'DPP' ? <HelpCircle size={18} strokeWidth={2.2} /> : activeContentType === 'MIND_MAP' ? <Network size={18} strokeWidth={2.2} /> : <BookMarked size={18} strokeWidth={2.2} />}
+                                {activeContentType === 'ALL' ? <Layers size={18} strokeWidth={2.2} /> : activeContentType === 'VIDEO' ? <PlayCircle size={18} strokeWidth={2.2} /> : activeContentType === 'DPP' ? <HelpCircle size={18} strokeWidth={2.2} /> : activeContentType === 'MIND_MAP' ? <Network size={18} strokeWidth={2.2} /> : <BookMarked size={18} strokeWidth={2.2} />}
                             </div>
                             <div className="space-y-0.5 min-w-0">
                                 <div className="flex items-center gap-2 flex-wrap">
@@ -1615,14 +1630,15 @@ const StudyMaterials = ({ cache, setCache, studentClass, initialType = 'VIDEO' }
                                     </span>
                                 </div>
                                 <h1 className="text-sm sm:text-base md:text-lg font-bold uppercase tracking-tight truncate text-white">
-                                    {activeContentType === 'VIDEO' ? 'Video Masterclasses' : activeContentType === 'DPP' ? 'Daily Practice Problems' : activeContentType === 'MIND_MAP' ? 'Chapter Concept Mind Maps' : 'Curriculum Study Vault'}
+                                    {activeContentType === 'ALL' ? 'Complete Study Vault' : activeContentType === 'VIDEO' ? 'Video Masterclasses' : activeContentType === 'DPP' ? 'Daily Practice Problems' : activeContentType === 'MIND_MAP' ? 'Chapter Concept Mind Maps' : 'Curriculum Notes & PDFs'}
                                 </h1>
                             </div>
                         </div>
 
-                        {/* Center/Right on desktop, 4-grid on mobile: Content-Type Filter Pills */}
-                        <div className="grid grid-cols-2 sm:grid-cols-4 md:flex items-center gap-1 bg-black/40 p-1 rounded-[5px] border border-white/10 w-full md:w-auto backdrop-blur-md">
+                        {/* Center/Right on desktop, 5-grid on mobile: Content-Type Filter Pills */}
+                        <div className="grid grid-cols-3 sm:grid-cols-5 md:flex items-center gap-1 bg-black/40 p-1 rounded-[5px] border border-white/10 w-full md:w-auto backdrop-blur-md">
                             {[
+                                { id: 'ALL', label: 'All Content', shortLabel: 'All', icon: Layers },
                                 { id: 'STUDY_MATERIAL', label: 'Notes & PDFs', shortLabel: 'Notes', icon: BookMarked },
                                 { id: 'VIDEO', label: 'Video Lectures', shortLabel: 'Videos', icon: PlayCircle },
                                 { id: 'DPP', label: 'DPP Sheets', shortLabel: 'DPP', icon: HelpCircle },
@@ -1763,11 +1779,21 @@ const StudyMaterials = ({ cache, setCache, studentClass, initialType = 'VIDEO' }
                             <Compass size={24} className="text-orange-500 opacity-40" />
                         </div>
                         <h3 className={`text-base font-bold tracking-tight uppercase mb-1 ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>
-                            {materials.length === 0 ? 'No Materials Available' : 'Select a Subject'}
+                            {materials.length === 0 ? 'No Materials Available' : 'No Content in this Category'}
                         </h3>
-                        <p className="text-[10px] font-medium text-slate-400 uppercase tracking-[0.2em]">
-                            {materials.length === 0 ? 'Check back later for newly assigned chapters' : 'Choose a subject above to explore curriculum and topics'}
+                        <p className="text-[10px] font-medium text-slate-400 uppercase tracking-[0.2em] text-center max-w-md px-4">
+                            {materials.length === 0 
+                                ? 'No study materials found for your class under this filter. Try selecting "All Content" or "Notes & PDFs".' 
+                                : 'No items match this content filter. Switch to "All Content" or "Notes & PDFs" above.'}
                         </p>
+                        {activeContentType !== 'ALL' && activeContentType !== 'STUDY_MATERIAL' && (
+                            <button
+                                onClick={() => setActiveContentType('STUDY_MATERIAL')}
+                                className="mt-4 px-4 py-2 bg-orange-500 hover:bg-orange-600 text-white text-xs font-bold uppercase tracking-wider rounded-[5px] transition-all cursor-pointer shadow-sm"
+                            >
+                                Switch to Notes & PDFs
+                            </button>
+                        )}
                     </div>
                 ) : (
                     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">

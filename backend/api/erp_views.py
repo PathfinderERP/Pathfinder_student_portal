@@ -519,8 +519,21 @@ def _sync_user_to_erp(user, admission_data):
             
         if erp_tag_id or erp_tag_name:
             tag_obj = None
-            if erp_tag_name: tag_obj = TargetExam.objects.filter(name__iexact=erp_tag_name).first()
-            if not tag_obj and erp_tag_id: tag_obj = TargetExam.objects.filter(erp_id=erp_tag_id).first()
+            if erp_tag_name:
+                # 1. Exact match (handles characters like '+' without Djongo regex escaping bugs)
+                tag_obj = TargetExam.objects.filter(name=erp_tag_name).first()
+                # 2. Case-insensitive query
+                if not tag_obj:
+                    tag_obj = TargetExam.objects.filter(name__iexact=erp_tag_name).first()
+                # 3. In-memory lookup across TargetExam master data
+                if not tag_obj:
+                    norm_target = str(erp_tag_name).strip().upper()
+                    for t in TargetExam.objects.all():
+                        if t.name and t.name.strip().upper() == norm_target:
+                            tag_obj = t
+                            break
+            if not tag_obj and erp_tag_id:
+                tag_obj = TargetExam.objects.filter(erp_id=erp_tag_id).first()
             
             # Update user.target_exam whether we found a tag_obj or it is None
             if tag_obj:
