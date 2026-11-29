@@ -601,6 +601,8 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
     const [debouncedSearch, setDebouncedSearch] = useState('');
     const debouncedSearchRef = useRef(null);
     const activeFetchKeysRef = useRef(new Set()); // Track in-flight requests
+    const masterDataCacheRef = useRef(null); // In-memory fallback when localStorage quota is exceeded
+    const masterDataCacheTimeRef = useRef(0);
 
     // Handle debounced search
     useEffect(() => {
@@ -969,20 +971,18 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
         return { headers: { 'Authorization': `Bearer ${activeToken}` } };
     }, [token]);
 
-    // Fetch Master Data (with localStorage cache)
+    // Fetch Master Data (with in-memory + non-blocking localStorage cache)
     const fetchMasterData = useCallback(async (force = false) => {
         const fetchKey = 'master-data';
         if (activeFetchKeysRef.current.has(fetchKey)) return;
 
-        // Check cache first
-        const cached = localStorage.getItem('masterDataCache');
-        const cacheTime = localStorage.getItem('masterDataCacheTime');
         const now = Date.now();
+        const CACHE_TTL = 7200000; // 2 hours
 
-        // Use cache if less than 2 hours old, not forced, and contains chapters
-        if (!force && cached && cacheTime && (now - JSON.parse(cacheTime) < 7200000)) {
-            try {
-                const data = JSON.parse(cached);
+        // Check in-memory cache first, then localStorage
+        if (!force) {
+            if (masterDataCacheRef.current && (now - masterDataCacheTimeRef.current < CACHE_TTL)) {
+                const data = masterDataCacheRef.current;
                 if (data.chapters) {
                     setClasses(data.classes);
                     setSubjects(data.subjects);
@@ -993,8 +993,33 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                     setExamDetails(data.examDetails);
                     return;
                 }
+            }
+
+            try {
+                const cached = localStorage.getItem('masterDataCache');
+                const cacheTime = localStorage.getItem('masterDataCacheTime');
+                if (cached && cacheTime && (now - JSON.parse(cacheTime) < CACHE_TTL)) {
+                    const data = JSON.parse(cached);
+                    if (data.chapters) {
+                        masterDataCacheRef.current = data;
+                        masterDataCacheTimeRef.current = JSON.parse(cacheTime);
+                        setClasses(data.classes);
+                        setSubjects(data.subjects);
+                        setTopics(data.topics);
+                        setExamTypes(data.examTypes);
+                        setTargetExams(data.targetExams);
+                        setChapters(data.chapters);
+                        setExamDetails(data.examDetails);
+                        return;
+                    }
+                }
             } catch (e) {
-                localStorage.removeItem('masterDataCache');
+                try {
+                    localStorage.removeItem('masterDataCache');
+                    localStorage.removeItem('masterDataCacheTime');
+                } catch (_) {
+                    // Ignore storage cleanup errors
+                }
             }
         }
 
@@ -1027,9 +1052,9 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                 examDetails: extractData(detailRes)
             };
 
-            // Cache for 2 hours
-            localStorage.setItem('masterDataCache', JSON.stringify(masterData));
-            localStorage.setItem('masterDataCacheTime', JSON.stringify(now));
+            // Always update in-memory cache and React state first
+            masterDataCacheRef.current = masterData;
+            masterDataCacheTimeRef.current = now;
 
             setClasses(masterData.classes);
             setSubjects(masterData.subjects);
@@ -1038,6 +1063,20 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
             setTargetExams(masterData.targetExams);
             setChapters(masterData.chapters);
             setExamDetails(masterData.examDetails);
+
+            // Try persisting to localStorage without blocking state updates if quota is exceeded
+            try {
+                localStorage.setItem('masterDataCache', JSON.stringify(masterData));
+                localStorage.setItem('masterDataCacheTime', JSON.stringify(now));
+            } catch (storageErr) {
+                console.warn('Master data cache could not be saved to localStorage:', storageErr);
+                try {
+                    localStorage.removeItem('masterDataCache');
+                    localStorage.removeItem('masterDataCacheTime');
+                } catch (_) {
+                    // Ignore storage cleanup errors
+                }
+            }
         } catch (err) {
             console.error("Failed to fetch master data", err);
         } finally {
