@@ -871,11 +871,27 @@ const TeacherActivity = ({ teachersData = [], isERPLoading, isDarkMode, onRefres
     const [searchQuery, setSearchQuery] = useState('');
     const [selectedTeacher, setSelectedTeacher] = useState(null);
     const [ratingFilter, setRatingFilter] = useState('');
+    const [centreFilter, setCentreFilter] = useState([]);
 
     // Auth and Activity Loading
     const { token, getApiUrl } = useAuth();
     const [activityData, setActivityData] = useState({});
     const [loadingActivity, setLoadingActivity] = useState({});
+
+    const uniqueCentres = useMemo(() => {
+        const set = new Set();
+        (Array.isArray(teachersData) ? teachersData : []).forEach(t => {
+            if (t.isActive === false) return;
+            const list = Array.isArray(t.centres)
+                ? t.centres
+                : (t.centre ? [t.centre] : []);
+            list.forEach(c => {
+                const name = String(c || '').trim();
+                if (name) set.add(name);
+            });
+        });
+        return Array.from(set).sort((a, b) => a.localeCompare(b));
+    }, [teachersData]);
 
     // Filtering
     const filteredTeachers = useMemo(() => {
@@ -890,6 +906,15 @@ const TeacherActivity = ({ teachersData = [], isERPLoading, isDarkMode, onRefres
                 (t.name || '').toLowerCase().includes(q) || 
                 (t.username || t.email || '').toLowerCase().includes(q)
             );
+        }
+
+        if (centreFilter.length > 0) {
+            filtered = filtered.filter(t => {
+                const list = Array.isArray(t.centres)
+                    ? t.centres
+                    : (t.centre ? [t.centre] : []);
+                return list.some(c => centreFilter.includes(String(c || '').trim()));
+            });
         }
         
         if (ratingFilter) {
@@ -908,7 +933,7 @@ const TeacherActivity = ({ teachersData = [], isERPLoading, isDarkMode, onRefres
         }
 
         return filtered;
-    }, [teachersData, searchQuery, ratingFilter, activityData]);
+    }, [teachersData, searchQuery, centreFilter, ratingFilter, activityData]);
 
     // Pagination
     const [currentPage, setCurrentPage] = useState(1);
@@ -977,7 +1002,16 @@ const TeacherActivity = ({ teachersData = [], isERPLoading, isDarkMode, onRefres
                                 className={`w-full pl-9 pr-4 py-2 text-sm rounded-[3px] border outline-none transition-all ${isDarkMode ? 'bg-white/5 border-white/10 focus:border-orange-500/50 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 focus:border-orange-400 focus:bg-white'}`}
                             />
                         </div>
-                        <div className="w-full md:w-64">
+                        <div className="w-full md:w-56">
+                            <MultiSelectDropdown
+                                options={uniqueCentres}
+                                selected={centreFilter}
+                                onChange={(val) => { setCentreFilter(val); setCurrentPage(1); }}
+                                placeholder="All Centres"
+                                isDarkMode={isDarkMode}
+                            />
+                        </div>
+                        <div className="w-full md:w-56">
                             <select
                                 value={ratingFilter}
                                 onChange={(e) => { setRatingFilter(e.target.value); setCurrentPage(1); }}
