@@ -1231,6 +1231,62 @@ class AdminAllPsychometricProfilesView(views.APIView):
                 }
                 data.append(item)
                 
+            if 'page' in request.query_params:
+                search_q = (request.query_params.get('search') or '').strip().lower()
+                center_q = (request.query_params.get('center') or '').strip()
+                class_q = (request.query_params.get('class_name') or '').strip()
+                career_q = (request.query_params.get('career') or '').strip().lower()
+
+                unique_classes = sorted(
+                    {
+                        str((r.get('raw_responses') or {}).get('basic_class'))
+                        for r in data
+                        if (r.get('raw_responses') or {}).get('basic_class')
+                    },
+                    key=lambda x: (int(x) if str(x).isdigit() else 999999, str(x)),
+                )
+
+                filtered = []
+                for r in data:
+                    if search_q:
+                        if (
+                            search_q not in (r.get('name') or '').lower()
+                            and search_q not in (r.get('email') or '').lower()
+                            and search_q not in (r.get('classification') or '').lower()
+                        ):
+                            continue
+                    raw = r.get('raw_responses') or {}
+                    if center_q and raw.get('basic_center') != center_q:
+                        continue
+                    if class_q and str(raw.get('basic_class') or '') != class_q:
+                        continue
+                    if career_q and career_q not in (raw.get('basic_career') or '').lower():
+                        continue
+                    filtered.append(r)
+
+                try:
+                    page_num = max(1, int(request.query_params.get('page', 1)))
+                except (TypeError, ValueError):
+                    page_num = 1
+                try:
+                    page_size = min(200, max(1, int(request.query_params.get('page_size', 10))))
+                except (TypeError, ValueError):
+                    page_size = 10
+
+                total_count = len(filtered)
+                total_pages = max(1, (total_count + page_size - 1) // page_size) if total_count > 0 else 1
+                if page_num > total_pages:
+                    page_num = total_pages
+                start = (page_num - 1) * page_size
+                return response.Response({
+                    'count': total_count,
+                    'page': page_num,
+                    'page_size': page_size,
+                    'total_pages': total_pages,
+                    'results': filtered[start:start + page_size],
+                    'unique_classes': unique_classes,
+                }, status=status.HTTP_200_OK)
+
             return response.Response(data, status=status.HTTP_200_OK)
         except Exception as e:
             return response.Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 
 export const useTestFilters = ({
     tests = [],
@@ -8,9 +8,22 @@ export const useTestFilters = ({
     masterCentres = [],
     isOMR = false,
     includeAllotmentStatus = false,
+    serverPaginated = false,
 }) => {
     const [searchTerm, setSearchTerm] = useState('');
+    const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
     const [selectedSessions, setSelectedSessions] = useState([]);
+
+    useEffect(() => {
+        if (!serverPaginated) {
+            setDebouncedSearchTerm(searchTerm);
+            return;
+        }
+        const t = setTimeout(() => {
+            setDebouncedSearchTerm(searchTerm);
+        }, 350);
+        return () => clearTimeout(t);
+    }, [searchTerm, serverPaginated]);
     const [selectedTargetExams, setSelectedTargetExams] = useState([]);
     const [selectedClassLevels, setSelectedClassLevels] = useState([]);
     const [selectedCentres, setSelectedCentres] = useState([]);
@@ -178,6 +191,7 @@ export const useTestFilters = ({
     }, [includeAllotmentStatus]);
 
     const filteredRecords = useMemo(() => {
+        if (serverPaginated) return tests;
         return tests.filter(t => {
             // 1. Text Search
             const searchLower = searchTerm.trim().toLowerCase();
@@ -304,7 +318,48 @@ export const useTestFilters = ({
 
             return matchesSearch && matchesSession && matchesTargetExam && matchesClassLevel && matchesCentres && matchesStatus && matchesCompletion && matchesOMR && matchesDateRange;
         });
-    }, [tests, searchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedStatus, selectedCompletion, isOMR, includeAllotmentStatus, startDate, endDate, dateFilterType]);
+    }, [tests, serverPaginated, searchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedStatus, selectedCompletion, isOMR, includeAllotmentStatus, startDate, endDate, dateFilterType]);
+
+    const buildQueryParams = useCallback((page = 1, pageSize = 10, extra = {}) => {
+        const params = new URLSearchParams();
+        params.set('page', String(page));
+        params.set('page_size', String(pageSize));
+        params.set('is_omr', isOMR ? 'true' : 'false');
+
+        if (debouncedSearchTerm && debouncedSearchTerm.trim()) {
+            params.set('search', debouncedSearchTerm.trim());
+        }
+        if (selectedSessions.length > 0) {
+            params.set('sessions', selectedSessions.map(s => s.label).filter(Boolean).join(','));
+        }
+        if (selectedTargetExams.length > 0) {
+            params.set('target_exams', selectedTargetExams.map(e => e.label).filter(Boolean).join(','));
+        }
+        if (selectedClassLevels.length > 0) {
+            params.set('class_levels', selectedClassLevels.map(c => c.label).filter(Boolean).join(','));
+        }
+        if (selectedCentres.length > 0) {
+            params.set('centres', selectedCentres.map(c => String(c.value)).filter(Boolean).join(','));
+        }
+        if (includeAllotmentStatus && selectedStatus?.value) {
+            params.set('status', selectedStatus.value);
+        }
+        if (selectedCompletion?.value) {
+            params.set('completion', selectedCompletion.value);
+        }
+        if (startDate) params.set('start_date', startDate);
+        if (endDate) params.set('end_date', endDate);
+        if (dateFilterType && dateFilterType !== 'any') params.set('date_type', dateFilterType);
+
+        Object.entries(extra || {}).forEach(([k, v]) => {
+            if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
+        });
+        return params;
+    }, [
+        isOMR, includeAllotmentStatus, debouncedSearchTerm,
+        selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres,
+        selectedStatus, selectedCompletion, startDate, endDate, dateFilterType
+    ]);
 
     const activeFiltersCount = useMemo(() => {
         let count = 0;
@@ -334,6 +389,7 @@ export const useTestFilters = ({
 
     return {
         searchTerm,
+        debouncedSearchTerm,
         setSearchTerm,
         selectedSessions,
         setSelectedSessions,
@@ -364,6 +420,7 @@ export const useTestFilters = ({
         filteredRecords,
         activeFiltersCount,
         handleClearAllFilters,
+        buildQueryParams,
     };
 };
 

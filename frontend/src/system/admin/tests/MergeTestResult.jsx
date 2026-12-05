@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
     FileSearch, Search, RefreshCw, Users, Merge, X, ChevronLeft, ChevronRight,
     Filter, Layers, Trophy, Medal, ArrowLeft, Loader2, Download
@@ -23,13 +23,19 @@ const MergeTestResult = ({ isOMR = false }) => {
 
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
+    const [totalCount, setTotalCount] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
     const [isLoading, setIsLoading] = useState(true);
     const [selectedTests, setSelectedTests] = useState([]);
+    const [selectedTestsMeta, setSelectedTestsMeta] = useState({});
     const activeFetchKeysRef = useRef(new Set()); // Track in-flight requests
+    const pageCacheRef = useRef({});
+    const testsAbortRef = useRef(null);
 
     const {
         searchTerm,
         setSearchTerm,
+        debouncedSearchTerm,
         selectedSessions,
         setSelectedSessions,
         selectedTargetExams,
@@ -48,6 +54,7 @@ const MergeTestResult = ({ isOMR = false }) => {
         filteredRecords: filteredTests,
         activeFiltersCount,
         handleClearAllFilters,
+        buildQueryParams,
     } = useTestFilters({
         tests,
         masterSessions,
@@ -56,6 +63,7 @@ const MergeTestResult = ({ isOMR = false }) => {
         masterCentres,
         isOMR,
         includeAllotmentStatus: false,
+        serverPaginated: true,
     });
 
     // ─── Merge / Leaderboard State ─────────────────────────────────────────────
@@ -65,42 +73,92 @@ const MergeTestResult = ({ isOMR = false }) => {
     const [lbPage, setLbPage] = useState(1);
     const [lbPerPage] = useState(20);
 
-    const axiosConfig = () => ({ headers: { Authorization: `Bearer ${token}` } });
+    const axiosConfig = useCallback(() => ({ headers: { Authorization: `Bearer ${token}` } }), [token]);
 
-    const fetchTests = async () => {
-        const fetchKey = 'test-list';
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
-
-        setIsLoading(true);
-        activeFetchKeysRef.current.add(fetchKey);
+    const fetchMasterDropdowns = useCallback(async () => {
         try {
             const apiUrl = getApiUrl();
-            const [res, sessRes, targetRes, classRes, centreRes] = await Promise.all([
-                axios.get(`${apiUrl}/api/tests/`, axiosConfig()),
+            const [sessRes, targetRes, classRes, centreRes] = await Promise.all([
                 axios.get(`${apiUrl}/api/master-data/sessions/`, axiosConfig()).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/target-exams/`, axiosConfig()).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/classes/`, axiosConfig()).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/centres/`, axiosConfig()).catch(() => ({ data: [] })),
             ]);
-            const data = res.data;
-            const testList = Array.isArray(data) ? data : (data.results || []);
-            setTests(testList);
             setMasterSessions(Array.isArray(sessRes.data) ? sessRes.data : (sessRes.data.results || []));
             setMasterTargetExams(Array.isArray(targetRes.data) ? targetRes.data : (targetRes.data.results || []));
             setMasterClassLevels(Array.isArray(classRes.data) ? classRes.data : (classRes.data.results || []));
             setMasterCentres(Array.isArray(centreRes.data) ? centreRes.data : (centreRes.data.results || []));
         } catch (err) {
+            console.error('Error fetching master dropdowns:', err);
+        }
+    }, [getApiUrl, axiosConfig]);
+
+    const fetchTests = useCallback(async (force = false) => {
+        const params = buildQueryParams(currentPage, itemsPerPage, force ? { refresh: 'true' } : {});
+        const cacheKey = params.toString();
+
+        if (force) {
+            pageCacheRef.current = {};
+            setIsLoading(true);
+        } else if (pageCacheRef.current[cacheKey]) {
+            const cached = pageCacheRef.current[cacheKey];
+            setTests(cached.results);
+            setTotalCount(cached.count);
+            setTotalPages(cached.totalPages);
+            setIsLoading(false);
+            return;
+        } else {
+            setIsLoading(true);
+        }
+
+        if (testsAbortRef.current) {
+            testsAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        testsAbortRef.current = controller;
+
+        try {
+            const apiUrl = getApiUrl();
+            const res = await axios.get(`${apiUrl}/api/tests/?${cacheKey}`, {
+                ...axiosConfig(),
+                signal: controller.signal,
+            });
+            const data = res.data;
+            const testList = Array.isArray(data) ? data : (data.results || []);
+            const count = Array.isArray(data) ? data.length : (data.count ?? testList.length);
+            const pages = Array.isArray(data) ? Math.max(1, Math.ceil(testList.length / itemsPerPage)) : (data.total_pages ?? Math.max(1, Math.ceil(count / itemsPerPage)));
+
+            if (!force) {
+                pageCacheRef.current[cacheKey] = { results: testList, count, totalPages: pages };
+            } else {
+                const cleanParams = buildQueryParams(currentPage, itemsPerPage);
+                pageCacheRef.current[cleanParams.toString()] = { results: testList, count, totalPages: pages };
+            }
+
+            setTests(testList);
+            setTotalCount(count);
+            setTotalPages(pages);
+        } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
             console.error('Error fetching tests:', err);
         } finally {
             setIsLoading(false);
-            activeFetchKeysRef.current.delete(fetchKey);
         }
-    };
+    }, [buildQueryParams, currentPage, itemsPerPage, getApiUrl, axiosConfig]);
+
+    useEffect(() => {
+        fetchMasterDropdowns();
+    }, [fetchMasterDropdowns]);
 
     useEffect(() => {
         fetchTests();
+    }, [fetchTests]);
 
-        const handleTestsUpdated = () => fetchTests();
+    useEffect(() => {
+        const handleTestsUpdated = () => {
+            pageCacheRef.current = {};
+            fetchTests(true);
+        };
         if (typeof window !== 'undefined') {
             window.addEventListener('tests-updated', handleTestsUpdated);
         }
@@ -108,11 +166,16 @@ const MergeTestResult = ({ isOMR = false }) => {
             if (typeof window !== 'undefined') {
                 window.removeEventListener('tests-updated', handleTestsUpdated);
             }
+            testsAbortRef.current?.abort();
         };
-    }, []);
+    }, [fetchTests]);
 
-    const pageCount = Math.ceil(filteredTests.length / itemsPerPage);
-    const currentTests = filteredTests.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+    useEffect(() => {
+        setCurrentPage(1);
+    }, [debouncedSearchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedCompletion, itemsPerPage]);
+
+    const pageCount = Math.max(1, totalPages);
+    const currentTests = tests;
 
     // ─── Table Drag Scroll ─────────────────────────────────────────────────────
     const tableContainerRef = useRef(null);
@@ -126,6 +189,10 @@ const MergeTestResult = ({ isOMR = false }) => {
 
     // ─── Selection ─────────────────────────────────────────────────────────────
     const handleSelectTest = (testId) => {
+        const testObj = tests.find(t => t.id === testId);
+        if (testObj) {
+            setSelectedTestsMeta(prev => ({ ...prev, [testId]: testObj }));
+        }
         setSelectedTests(prev => prev.includes(testId) ? prev.filter(id => id !== testId) : [...prev, testId]);
     };
 
@@ -395,14 +462,14 @@ const MergeTestResult = ({ isOMR = false }) => {
                 setSelectedCompletion={setSelectedCompletion}
                 activeFiltersCount={activeFiltersCount}
                 onClearAll={handleClearAllFilters}
-                totalCount={tests.length}
-                filteredCount={filteredTests.length}
+                totalCount={totalCount}
+                filteredCount={totalCount}
                 isDarkMode={isDarkMode}
                 headerTitle="Merge Test Result"
                 headerSubtitle="Combine multi-paper exams (e.g. JEE Adv Paper 1 + Paper 2) into a unified leaderboard"
                 customActions={
                     <button
-                        onClick={fetchTests}
+                        onClick={() => fetchTests(true)}
                         className={`p-2.5 rounded-[5px] border transition-all active:rotate-180 duration-500 ${isDarkMode ? 'bg-white/5 border-white/10 text-blue-400' : 'bg-white border-slate-200 text-blue-500 hover:bg-blue-50'}`}
                         title="Refresh Tests"
                     >
@@ -420,14 +487,17 @@ const MergeTestResult = ({ isOMR = false }) => {
                                 {selectedTests.length} Test{selectedTests.length > 1 ? 's' : ''} Selected
                             </span>
                             <div className="flex gap-2 flex-wrap">
-                                {tests.filter(t => selectedTests.includes(t.id)).map(t => (
-                                    <span key={t.id} className={`flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] text-[10px] font-black uppercase ${isDarkMode ? 'bg-white/10 text-white' : 'bg-white text-slate-700 shadow-sm border border-slate-200'}`}>
-                                        {t.name}
-                                        <button onClick={() => handleSelectTest(t.id)} className="opacity-50 hover:opacity-100 hover:text-red-500 transition-colors">
-                                            <X size={11} strokeWidth={3} />
-                                        </button>
-                                    </span>
-                                ))}
+                                {selectedTests.map(id => {
+                                    const t = tests.find(item => item.id === id) || selectedTestsMeta[id];
+                                    return (
+                                        <span key={id} className={`flex items-center gap-1.5 px-2.5 py-1 rounded-[5px] text-[10px] font-black uppercase ${isDarkMode ? 'bg-white/10 text-white' : 'bg-white text-slate-700 shadow-sm border border-slate-200'}`}>
+                                            {t?.name || id}
+                                            <button onClick={() => handleSelectTest(id)} className="opacity-50 hover:opacity-100 hover:text-red-500 transition-colors">
+                                                <X size={11} strokeWidth={3} />
+                                            </button>
+                                        </span>
+                                    );
+                                })}
                             </div>
                         </div>
                         <div className="flex items-center gap-3">
@@ -466,8 +536,21 @@ const MergeTestResult = ({ isOMR = false }) => {
                                 <th className="py-5 px-6 w-12">
                                     <input
                                         type="checkbox"
-                                        checked={selectedTests.length === filteredTests.length && filteredTests.length > 0}
-                                        onChange={(e) => setSelectedTests(e.target.checked ? filteredTests.map(t => t.id) : [])}
+                                        checked={currentTests.length > 0 && currentTests.every(t => selectedTests.includes(t.id))}
+                                        onChange={(e) => {
+                                            const pageIds = currentTests.map(t => t.id);
+                                            if (e.target.checked) {
+                                                setSelectedTestsMeta(prev => {
+                                                    const next = { ...prev };
+                                                    currentTests.forEach(t => { next[t.id] = t; });
+                                                    return next;
+                                                });
+                                                setSelectedTests(prev => Array.from(new Set([...prev, ...pageIds])));
+                                            } else {
+                                                const pageIdSet = new Set(pageIds);
+                                                setSelectedTests(prev => prev.filter(id => !pageIdSet.has(id)));
+                                            }
+                                        }}
                                         className="w-4 h-4 rounded accent-orange-500"
                                     />
                                 </th>
@@ -545,7 +628,7 @@ const MergeTestResult = ({ isOMR = false }) => {
                 </div>
 
                 {/* Pagination Footer */}
-                {filteredTests.length > 0 && (
+                {totalCount > 0 && (
                     <div className={`px-8 py-5 border-t flex flex-col sm:flex-row justify-between items-center gap-6 ${isDarkMode ? 'bg-white/5 border-white/5' : 'bg-slate-50/50 border-slate-100'}`}>
                         <div className="flex items-center gap-8">
                             <div className="flex items-center gap-3">
@@ -559,7 +642,7 @@ const MergeTestResult = ({ isOMR = false }) => {
                                 </select>
                             </div>
                             <div className={`text-[10px] font-black uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-                                Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, filteredTests.length)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{filteredTests.length}</span> results
+                                Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, totalCount)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{totalCount}</span> results
                             </div>
                         </div>
                         <div className="flex items-center gap-2">

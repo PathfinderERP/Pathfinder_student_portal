@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo, lazy, Suspense } from 'react';
 import axios from 'axios';
 import {
     LayoutDashboard, MapPin, Layers, FileText, Database,
@@ -32,14 +32,14 @@ import SettingsPage from './settings/SettingsPage';
 import UserManagementTable from './admin/UserManagementTable';
 import LoginHistory from './admin/LoginHistory';
 import MasterDataManagement from './admin/MasterDataManagement';
-import TestCreate from './admin/tests/TestCreate';
-import TestAllotment from './admin/tests/TestAllotment';
-import TestResponses from './admin/tests/TestResponses';
-import MergeTestResult from './admin/tests/MergeTestResult';
-import TestResult from './admin/tests/TestResult';
-import StudentReviews from './admin/tests/StudentReviews';
-import PsychometricResponses from './admin/tests/PsychometricResponses';
-import ChapterTestResultsAdmin from './admin/tests/ChapterTestResultsAdmin';
+const TestCreate = lazy(() => import('./admin/tests/TestCreate'));
+const TestAllotment = lazy(() => import('./admin/tests/TestAllotment'));
+const TestResponses = lazy(() => import('./admin/tests/TestResponses'));
+const MergeTestResult = lazy(() => import('./admin/tests/MergeTestResult'));
+const TestResult = lazy(() => import('./admin/tests/TestResult'));
+const StudentReviews = lazy(() => import('./admin/tests/StudentReviews'));
+const PsychometricResponses = lazy(() => import('./admin/tests/PsychometricResponses'));
+const ChapterTestResultsAdmin = lazy(() => import('./admin/tests/ChapterTestResultsAdmin'));
 import QuestionBank from './admin/QuestionBank';
 
 // Package Components
@@ -867,7 +867,18 @@ const SystemDashboard = () => {
                             key={tab}
                             className={`${isActive ? 'block' : 'hidden'} transition-all`}
                         >
-                            {renderPage(tab)}
+                            <Suspense
+                                fallback={
+                                    <div className="flex flex-col items-center justify-center py-24 gap-3">
+                                        <div className="w-8 h-8 border-4 border-orange-500/20 border-t-orange-500 rounded-full animate-spin" />
+                                        <span className={`text-xs font-bold uppercase tracking-widest ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                                            Loading module...
+                                        </span>
+                                    </div>
+                                }
+                            >
+                                {renderPage(tab)}
+                            </Suspense>
                         </div>
                     );
                 })}

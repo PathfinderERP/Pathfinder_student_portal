@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import axios from 'axios';
 import { useTheme } from '../../../context/ThemeContext';
 import { useAuth } from '../../../context/AuthContext';
@@ -54,16 +54,31 @@ const PsychometricResponses = () => {
     // Pagination
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
+    const [totalCount, setTotalCount] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
+    const [uniqueClasses, setUniqueClasses] = useState([]);
+    const [debouncedSearch, setDebouncedSearch] = useState('');
+    const [debouncedCareer, setDebouncedCareer] = useState('');
     const [jumpPageInput, setJumpPageInput] = useState('');
     const [questionMap, setQuestionMap] = useState(QUESTION_MAPPING);
+    const pageCacheRef = useRef({});
+    const abortControllerRef = useRef(null);
 
     useEffect(() => {
-        fetchResponses();
-        fetchCentres();
-        fetchQuestions();
-    }, [token, getApiUrl]);
+        const timer = setTimeout(() => {
+            setDebouncedSearch(searchTerm.trim());
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [searchTerm]);
 
-    const fetchQuestions = async () => {
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            setDebouncedCareer(filterCareer.trim());
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [filterCareer]);
+
+    const fetchQuestions = useCallback(async () => {
         if (!token) return;
         try {
             const response = await axios.get(`${getApiUrl()}/api/master-data/psychometric-questions/?is_active=true`, {
@@ -78,9 +93,9 @@ const PsychometricResponses = () => {
         } catch (error) {
             console.error("Failed to fetch questions", error);
         }
-    };
+    }, [getApiUrl, token]);
 
-    const fetchCentres = async () => {
+    const fetchCentres = useCallback(async () => {
         if (!token) return;
         try {
             const response = await axios.get(`${getApiUrl()}/api/admin/erp-centres/`, {
@@ -97,22 +112,76 @@ const PsychometricResponses = () => {
         } catch (error) {
             console.error("Failed to fetch centres", error);
         }
-    };
+    }, [getApiUrl, token]);
 
-    const fetchResponses = async () => {
+    const fetchResponses = useCallback(async (force = false) => {
         if (!token) return;
+        const params = new URLSearchParams({
+            page: String(currentPage),
+            page_size: String(itemsPerPage),
+        });
+        if (debouncedSearch) params.set('search', debouncedSearch);
+        if (filterCenter) params.set('center', filterCenter);
+        if (filterClass) params.set('class_name', filterClass);
+        if (debouncedCareer) params.set('career', debouncedCareer);
+        const cacheKey = params.toString();
+
+        if (force) {
+            pageCacheRef.current = {};
+        } else if (pageCacheRef.current[cacheKey]) {
+            const cached = pageCacheRef.current[cacheKey];
+            setResponses(cached.results);
+            setTotalCount(cached.count);
+            setTotalPages(cached.totalPages);
+            if (cached.uniqueClasses) setUniqueClasses(cached.uniqueClasses);
+            setIsLoading(false);
+            return;
+        }
+
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         setIsLoading(true);
         try {
-            const response = await axios.get(`${getApiUrl()}/api/admin/all-psychometric-profiles/`, {
-                headers: { Authorization: `Bearer ${token}` }
+            const response = await axios.get(`${getApiUrl()}/api/admin/all-psychometric-profiles/?${cacheKey}`, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: controller.signal,
             });
-            setResponses(response.data || []);
+            const payload = response.data;
+            const list = Array.isArray(payload) ? payload : (payload.results || []);
+            const count = Array.isArray(payload) ? payload.length : (payload.count ?? list.length);
+            const pages = Array.isArray(payload) ? Math.max(1, Math.ceil(list.length / itemsPerPage)) : (payload.total_pages ?? Math.max(1, Math.ceil(count / itemsPerPage)));
+            const classes = Array.isArray(payload)
+                ? [...new Set(list.map(r => (r.raw_responses || {}).basic_class).filter(Boolean))].sort((a, b) => a - b)
+                : (payload.unique_classes || []);
+
+            pageCacheRef.current[cacheKey] = { results: list, count, totalPages: pages, uniqueClasses: classes };
+            setResponses(list);
+            setTotalCount(count);
+            setTotalPages(pages);
+            setUniqueClasses(classes);
         } catch (error) {
+            if (axios.isCancel?.(error) || error.name === 'CanceledError' || error.code === 'ERR_CANCELED') return;
             console.error('Failed to fetch psychometric profiles:', error);
         } finally {
             setIsLoading(false);
         }
-    };
+    }, [token, getApiUrl, currentPage, itemsPerPage, debouncedSearch, filterCenter, filterClass, debouncedCareer]);
+
+    useEffect(() => {
+        fetchCentres();
+        fetchQuestions();
+    }, [fetchCentres, fetchQuestions]);
+
+    useEffect(() => {
+        fetchResponses();
+        return () => {
+            abortControllerRef.current?.abort();
+        };
+    }, [fetchResponses]);
 
     const handleDelete = async (email, e) => {
         e.stopPropagation();
@@ -122,30 +191,15 @@ const PsychometricResponses = () => {
             await axios.delete(`${getApiUrl()}/api/admin/student-psychometric-profile/${encodeURIComponent(email)}/`, {
                 headers: { Authorization: `Bearer ${token}` }
             });
-            setResponses(prev => prev.filter(r => r.email !== email));
+            pageCacheRef.current = {};
+            fetchResponses(true);
         } catch (error) {
             console.error('Failed to delete psychometric profile:', error);
             alert("Failed to delete the profile. Please try again.");
         }
     };
 
-    const filteredResponses = responses.filter(r => {
-        const matchesSearch = (r.name || '').toLowerCase().includes(searchTerm.toLowerCase()) || 
-            (r.email || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-            (r.classification || '').toLowerCase().includes(searchTerm.toLowerCase());
-            
-        const raw = r.raw_responses || {};
-        const matchesCenter = filterCenter ? (raw.basic_center === filterCenter) : true;
-        const matchesClass = filterClass ? (raw.basic_class === filterClass) : true;
-        const matchesCareer = filterCareer ? ((raw.basic_career || '').toLowerCase().includes(filterCareer.toLowerCase())) : true;
-        
-        return matchesSearch && matchesCenter && matchesClass && matchesCareer;
-    });
-
-    const uniqueClasses = [...new Set(responses.map(r => (r.raw_responses || {}).basic_class).filter(Boolean))].sort((a, b) => a - b);
-
-    const totalPages = Math.ceil(filteredResponses.length / itemsPerPage);
-    const paginatedResponses = filteredResponses.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+    const paginatedResponses = responses;
 
     const handleJumpToPage = (e) => {
         e.preventDefault();
@@ -181,7 +235,7 @@ const PsychometricResponses = () => {
                         />
                     </div>
                     <button 
-                        onClick={fetchResponses}
+                        onClick={() => fetchResponses(true)}
                         disabled={isLoading}
                         className={`p-2.5 rounded-[5px] border transition-colors ${isLoading ? 'opacity-50 cursor-not-allowed' : ''} ${isDarkMode ? 'bg-white/5 border-white/10 hover:bg-white/10' : 'bg-white border-slate-200 hover:bg-slate-50'}`}
                         title="Refresh Data"
@@ -245,7 +299,7 @@ const PsychometricResponses = () => {
                         <Activity size={32} className="text-purple-500 animate-spin mb-4" />
                         <p className={`text-sm font-bold uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>Loading Responses...</p>
                     </div>
-                ) : filteredResponses.length === 0 ? (
+                ) : paginatedResponses.length === 0 ? (
                     <div className="flex flex-col items-center justify-center h-64">
                         <Brain size={48} className={`mb-4 opacity-20 ${isDarkMode ? 'text-white' : 'text-slate-900'}`} />
                         <h3 className="text-lg font-bold mb-1">No responses found</h3>
@@ -381,7 +435,7 @@ const PsychometricResponses = () => {
                     </div>
 
                     {/* Pagination Controls */}
-                    {totalPages > 0 && (
+                    {totalCount > 0 && (
                         <div className="p-6 flex flex-col md:flex-row justify-between items-center gap-6 border-t border-slate-100 dark:border-white/5 bg-slate-50/50 dark:bg-white/2">
                             <div className="flex items-center gap-4">
                                 <span className="text-xs font-bold opacity-50 uppercase tracking-widest">Show</span>
@@ -397,7 +451,9 @@ const PsychometricResponses = () => {
                                         <option key={val} value={val}>{val} Rows</option>
                                     ))}
                                 </select>
-                                <span className="text-xs font-bold opacity-50 uppercase tracking-widest">per page</span>
+                                <span className="text-xs font-bold opacity-50 uppercase tracking-widest">
+                                    per page ({totalCount} total)
+                                </span>
                             </div>
 
                             <div className="flex items-center gap-2">
@@ -409,18 +465,25 @@ const PsychometricResponses = () => {
                                     Prev
                                 </button>
                                 <div className="flex items-center bg-slate-100 dark:bg-white/5 p-1 rounded-[5px] gap-1">
-                                    {Array.from({ length: totalPages }, (_, i) => i + 1).map(page => (
-                                        <button
-                                            key={page}
-                                            onClick={() => setCurrentPage(page)}
-                                            className={`w-8 h-8 rounded-[5px] font-black text-[10px] transition-all ${currentPage === page
-                                                ? 'bg-purple-500 text-white shadow-lg shadow-purple-500/40'
-                                                : 'hover:bg-white/10 opacity-50 hover:opacity-100'
-                                                }`}
-                                        >
-                                            {page}
-                                        </button>
-                                    ))}
+                                    {Array.from({ length: Math.min(totalPages, 7) }, (_, i) => {
+                                        let page;
+                                        if (totalPages <= 7) page = i + 1;
+                                        else if (currentPage <= 4) page = i + 1;
+                                        else if (currentPage >= totalPages - 3) page = totalPages - 6 + i;
+                                        else page = currentPage - 3 + i;
+                                        return (
+                                            <button
+                                                key={page}
+                                                onClick={() => setCurrentPage(page)}
+                                                className={`w-8 h-8 rounded-[5px] font-black text-[10px] transition-all ${currentPage === page
+                                                    ? 'bg-purple-500 text-white shadow-lg shadow-purple-500/40'
+                                                    : 'hover:bg-white/10 opacity-50 hover:opacity-100'
+                                                    }`}
+                                            >
+                                                {page}
+                                            </button>
+                                        );
+                                    })}
                                 </div>
                                 <button
                                     disabled={currentPage === totalPages}

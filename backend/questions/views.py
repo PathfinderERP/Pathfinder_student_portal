@@ -13,8 +13,9 @@ import csv
 import io
 import os
 import json
+import re
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 import fitz  # PyMuPDF
 import PIL.Image
 import google.generativeai as genai
@@ -31,7 +32,264 @@ class QuestionViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = None
 
+    @staticmethod
+    def _parse_json_field(val, default=None):
+        if val is None:
+            return [] if default is None else default
+        if isinstance(val, (list, dict)):
+            return val
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                return parsed if parsed is not None else ([] if default is None else default)
+            except Exception:
+                return [] if default is None else default
+        return [] if default is None else default
+
+    @classmethod
+    def _serialize_mongo_question(cls, doc):
+        def _fmt_dt(dt):
+            if hasattr(dt, 'isoformat'):
+                s = dt.isoformat()
+                return s.replace('+00:00', 'Z')
+            return dt
+
+        return {
+            'id': str(doc.get('_id', '')),
+            'class_level': doc.get('class_level_id'),
+            'subject': doc.get('subject_id'),
+            'chapter': doc.get('chapter_id'),
+            'topic': doc.get('topic_id'),
+            'exam_type': doc.get('exam_type_id'),
+            'target_exam': doc.get('target_exam_id'),
+            'test_name': doc.get('test_name_id'),
+            'class_levels': cls._parse_json_field(doc.get('class_levels'), []),
+            'subjects': cls._parse_json_field(doc.get('subjects'), []),
+            'chapters': cls._parse_json_field(doc.get('chapters'), []),
+            'topics': cls._parse_json_field(doc.get('topics'), []),
+            'exam_types': cls._parse_json_field(doc.get('exam_types'), []),
+            'target_exams': cls._parse_json_field(doc.get('target_exams'), []),
+            'test_names': cls._parse_json_field(doc.get('test_names'), []),
+            'difficulty_levels': cls._parse_json_field(doc.get('difficulty_levels'), []),
+            'question_type': doc.get('question_type') or 'SINGLE_CHOICE',
+            'difficulty_level': doc.get('difficulty_level') or '1',
+            'solve_time': doc.get('solve_time') if doc.get('solve_time') is not None else 60,
+            'content': doc.get('content') or '',
+            'image_1': doc.get('image_1'),
+            'image_2': doc.get('image_2'),
+            'solution': doc.get('solution'),
+            'question_options': cls._parse_json_field(doc.get('question_options'), []),
+            'answer_from': doc.get('answer_from'),
+            'answer_to': doc.get('answer_to'),
+            'has_calculator': bool(doc.get('has_calculator', False)),
+            'use_numeric_options': bool(doc.get('use_numeric_options', False)),
+            'is_wrong': bool(doc.get('is_wrong', False)),
+            'created_at': _fmt_dt(doc.get('created_at')),
+            'updated_at': _fmt_dt(doc.get('updated_at')),
+        }
+
+    @staticmethod
+    def _build_mongo_question_query(params):
+        from master_data.models import Subject, Chapter, Topic
+        and_conditions = []
+
+        fk_fields = [
+            ('class_level', 'class_level_id', 'class_levels'),
+            ('subject', 'subject_id', 'subjects'),
+            ('chapter', 'chapter_id', 'chapters'),
+            ('topic', 'topic_id', 'topics'),
+            ('exam_type', 'exam_type_id', 'exam_types'),
+            ('target_exam', 'target_exam_id', 'target_exams'),
+            ('test_name', 'test_name_id', 'test_names'),
+        ]
+
+        for param, db_col, json_col in fk_fields:
+            raw = params.get(param)
+            if not raw:
+                continue
+            tokens = [t.strip() for t in str(raw).split(',') if t.strip()]
+            if not tokens:
+                continue
+
+            include_null = any(t.lower() == 'null' or t == '__NULL__' for t in tokens)
+            val_tokens = [t for t in tokens if t.lower() != 'null' and t != '__NULL__']
+            or_clauses = []
+
+            if include_null:
+                or_clauses.append({
+                    '$and': [
+                        {'$or': [{db_col: None}, {db_col: {'$exists': False}}]},
+                        {'$or': [{json_col: None}, {json_col: []}, {json_col: '[]'}, {json_col: ''}, {json_col: {'$exists': False}}]},
+                    ]
+                })
+
+            if val_tokens:
+                match_vals = []
+                for t in val_tokens:
+                    match_vals.append(t)
+                    if t.isdigit():
+                        match_vals.append(int(t))
+                match_vals = list(set(match_vals))
+                or_clauses.append({db_col: {'$in': match_vals}})
+                or_clauses.append({json_col: {'$in': match_vals}})
+                for t in val_tokens:
+                    esc = re.escape(t)
+                    or_clauses.append({json_col: {'$regex': rf'(?:^|[\[, ])"?{esc}"?(?:[\], ]|$)'}})
+
+            if len(or_clauses) == 1:
+                and_conditions.append(or_clauses[0])
+            elif or_clauses:
+                and_conditions.append({'$or': or_clauses})
+
+        diff_raw = params.get('difficulty_level')
+        if diff_raw:
+            level_key_to_num = {
+                'very_easy': '1',
+                'easy': '2',
+                'moderate': '3',
+                'hard': '4',
+                'very_hard': '5',
+            }
+            level_num_to_key = {v: k for k, v in level_key_to_num.items()}
+            diff_tokens = [t.strip().lower() for t in str(diff_raw).split(',') if t.strip()]
+            expanded = set()
+            for dt_val in diff_tokens:
+                expanded.add(dt_val)
+                if dt_val in level_key_to_num:
+                    expanded.add(level_key_to_num[dt_val])
+                if dt_val in level_num_to_key:
+                    expanded.add(level_num_to_key[dt_val])
+            if expanded:
+                exp_list = list(expanded)
+                diff_or = [
+                    {'difficulty_level': {'$in': exp_list}},
+                    {'difficulty_levels': {'$in': exp_list}},
+                ]
+                for dv in exp_list:
+                    diff_or.append({'difficulty_levels': {'$regex': re.escape(dv), '$options': 'i'}})
+                and_conditions.append({'$or': diff_or})
+
+        q_type = params.get('question_type')
+        if q_type:
+            and_conditions.append({'question_type': q_type})
+
+        is_wrong = params.get('is_wrong')
+        if is_wrong is not None and is_wrong != '':
+            and_conditions.append({'is_wrong': str(is_wrong).lower() == 'true'})
+
+        filter_date = params.get('filter_date')
+        if filter_date:
+            try:
+                start_dt = datetime.strptime(filter_date.strip(), '%Y-%m-%d')
+                end_dt = start_dt + timedelta(days=1)
+                and_conditions.append({'created_at': {'$gte': start_dt, '$lt': end_dt}})
+            except ValueError:
+                pass
+
+        search_raw = (params.get('search') or '').strip()
+        if search_raw:
+            search_lower = search_raw.lower()
+            norm_search = re.sub(r'[^a-z0-9]', '', search_lower)
+            search_or = [{'content': {'$regex': re.escape(search_raw), '$options': 'i'}}]
+
+            if ObjectId.is_valid(search_raw):
+                search_or.append({'_id': ObjectId(search_raw)})
+
+            def _matching_master_ids(model_cls):
+                ids = []
+                for obj_id, name in model_cls.objects.values_list('id', 'name'):
+                    if not name:
+                        continue
+                    n_low = str(name).lower()
+                    if search_lower in n_low or (norm_search and norm_search in re.sub(r'[^a-z0-9]', '', n_low)):
+                        ids.append(obj_id)
+                        ids.append(str(obj_id))
+                return ids
+
+            sub_ids = _matching_master_ids(Subject)
+            if sub_ids:
+                search_or.append({'subject_id': {'$in': sub_ids}})
+            chap_ids = _matching_master_ids(Chapter)
+            if chap_ids:
+                search_or.append({'chapter_id': {'$in': chap_ids}})
+            top_ids = _matching_master_ids(Topic)
+            if top_ids:
+                search_or.append({'topic_id': {'$in': top_ids}})
+
+            and_conditions.append({'$or': search_or})
+
+        if len(and_conditions) > 1:
+            return {'$and': and_conditions}
+        return and_conditions[0] if and_conditions else {}
+
+    def _list_paginated_pymongo(self, request):
+        import hashlib
+        from django.core.cache import cache
+        from api.db_utils import get_db
+
+        force_refresh = str(request.query_params.get('refresh', '')).lower() == 'true'
+        ver = cache.get("question_bank_page_ver_v1", 1)
+        param_items = sorted(
+            (k, v) for k, v in request.query_params.items() if k != 'refresh'
+        )
+        param_hash = hashlib.md5(json.dumps(param_items, sort_keys=True).encode()).hexdigest()
+        page_cache_key = f"question_bank_pg_v{ver}_{param_hash}"
+
+        if not force_refresh:
+            cached_payload = cache.get(page_cache_key)
+            if cached_payload is not None:
+                return Response(cached_payload)
+
+        db = get_db()
+        if db is None:
+            return None
+
+        col = db['questions_question']
+        mongo_query = self._build_mongo_question_query(request.query_params)
+        sort_by = request.query_params.get('sort_by', 'newest')
+        sort_dir = 1 if sort_by == 'oldest' else -1
+
+        if str(request.query_params.get('ids_only', '')).lower() == 'true':
+            ids = [str(d['_id']) for d in col.find(mongo_query, {'_id': 1}).sort('created_at', sort_dir)]
+            payload = {'ids': ids, 'count': len(ids)}
+            cache.set(page_cache_key, payload, 3600)
+            return Response(payload)
+
+        try:
+            page_num = max(1, int(request.query_params.get('page', 1)))
+        except (TypeError, ValueError):
+            page_num = 1
+
+        try:
+            page_size = min(200, max(1, int(request.query_params.get('page_size', 20))))
+        except (TypeError, ValueError):
+            page_size = 20
+
+        total_count = col.estimated_document_count() if not mongo_query else col.count_documents(mongo_query)
+        total_pages = max(1, (total_count + page_size - 1) // page_size) if total_count > 0 else 1
+        if page_num > total_pages:
+            page_num = total_pages
+
+        skip = (page_num - 1) * page_size
+        docs = list(col.find(mongo_query).sort('created_at', sort_dir).skip(skip).limit(page_size))
+        results = [self._serialize_mongo_question(d) for d in docs]
+
+        payload = {
+            'count': total_count,
+            'page': page_num,
+            'page_size': page_size,
+            'total_pages': total_pages,
+            'results': results,
+        }
+        cache.set(page_cache_key, payload, 3600)
+        return Response(payload)
+
     def list(self, request, *args, **kwargs):
+        if 'page' in request.query_params or str(request.query_params.get('ids_only', '')).lower() == 'true':
+            paginated_resp = self._list_paginated_pymongo(request)
+            if paginated_resp is not None:
+                return paginated_resp
+
         from django.core.cache import cache
         is_unfiltered = len(request.query_params) == 0
         cache_key = "question_bank_all_v1"
@@ -455,6 +713,11 @@ class QuestionViewSet(viewsets.ModelViewSet):
         cache.delete("dashboard_question_stats_v1")
         cache.delete("dashboard_section_stats_v1")
         cache.delete("question_bank_all_v1")
+        try:
+            cache.incr("question_bank_page_ver_v1")
+        except Exception:
+            v = cache.get("question_bank_page_ver_v1", 1)
+            cache.set("question_bank_page_ver_v1", v + 1, 86400 * 30)
         cache.set("global_test_update_v1", timezone.now().timestamp(), 86400 * 30)
 
     def _sync_single_and_multi_fields(self, instance):
@@ -553,6 +816,171 @@ class QuestionViewSet(viewsets.ModelViewSet):
 
         if updated:
             instance.save()
+
+    @staticmethod
+    def _normalize_fk_id(val):
+        if val is None or isinstance(val, bool):
+            return None
+        if isinstance(val, int):
+            return val
+        s = str(val).strip()
+        if not s or s.lower() in ('null', 'none', '__null__'):
+            return None
+        if s.isdigit():
+            return int(s)
+        if ObjectId.is_valid(s):
+            return ObjectId(s)
+        return s
+
+    @classmethod
+    def _prepare_mongo_question_fields(cls, data, partial=False):
+        now = timezone.now()
+        fields = {'updated_at': now}
+        if not partial:
+            fields['created_at'] = now
+
+        def _clean_list(raw):
+            parsed = cls._parse_json_field(raw, []) if isinstance(raw, str) else (list(raw) if isinstance(raw, (list, tuple)) else [])
+            cleaned = []
+            for item in parsed:
+                if item is None:
+                    continue
+                if isinstance(item, str) and item.strip().lower() in ('', 'null', 'none', '__null__'):
+                    continue
+                cleaned.append(item)
+            return cleaned
+
+        fk_pairs = [
+            ('class_level', 'class_level_id', 'class_levels'),
+            ('subject', 'subject_id', 'subjects'),
+            ('chapter', 'chapter_id', 'chapters'),
+            ('topic', 'topic_id', 'topics'),
+            ('exam_type', 'exam_type_id', 'exam_types'),
+            ('target_exam', 'target_exam_id', 'target_exams'),
+            ('test_name', 'test_name_id', 'test_names'),
+        ]
+
+        for single_key, db_col, multi_key in fk_pairs:
+            if not partial or single_key in data or multi_key in data:
+                single_val = cls._normalize_fk_id(data.get(single_key))
+                multi_list = _clean_list(data.get(multi_key)) if multi_key in data else []
+                if multi_list and single_val is None:
+                    single_val = cls._normalize_fk_id(multi_list[0])
+                elif single_val is not None and not multi_list:
+                    multi_list = [single_val if isinstance(single_val, int) else str(single_val)]
+                fields[db_col] = single_val
+                fields[multi_key] = json.dumps(multi_list)
+
+        if not partial or 'difficulty_level' in data or 'difficulty_levels' in data:
+            diff_val = data.get('difficulty_level')
+            diff_list = [str(x) for x in _clean_list(data.get('difficulty_levels'))] if 'difficulty_levels' in data else []
+            if diff_list and not diff_val:
+                diff_val = str(diff_list[0])
+            elif diff_val and not diff_list:
+                diff_list = [str(diff_val)]
+            if not partial and not diff_val:
+                diff_val = '1'
+            if diff_val is not None:
+                fields['difficulty_level'] = str(diff_val)
+            fields['difficulty_levels'] = json.dumps(diff_list)
+
+        if not partial or 'question_type' in data:
+            fields['question_type'] = data.get('question_type') or 'SINGLE_CHOICE'
+
+        if not partial or 'solve_time' in data:
+            raw_st = data.get('solve_time', 60)
+            try:
+                fields['solve_time'] = int(raw_st) if raw_st not in (None, '') else 60
+            except (TypeError, ValueError):
+                fields['solve_time'] = 60
+
+        for text_key, default_val in (('content', ''), ('solution', ''), ('image_1', None), ('image_2', None)):
+            if not partial or text_key in data:
+                val = data.get(text_key, default_val)
+                fields[text_key] = default_val if val is None else val
+
+        if not partial or 'question_options' in data:
+            opts = data.get('question_options', [])
+            if isinstance(opts, str):
+                opts = cls._parse_json_field(opts, [])
+            fields['question_options'] = json.dumps(opts if isinstance(opts, list) else [])
+
+        for num_key in ('answer_from', 'answer_to'):
+            if not partial or num_key in data:
+                val = data.get(num_key)
+                if val in (None, ''):
+                    fields[num_key] = None
+                else:
+                    try:
+                        fields[num_key] = float(val)
+                    except (TypeError, ValueError):
+                        fields[num_key] = None
+
+        for bool_key in ('has_calculator', 'use_numeric_options', 'is_wrong'):
+            if not partial or bool_key in data:
+                val = data.get(bool_key, False)
+                fields[bool_key] = (val.lower() == 'true') if isinstance(val, str) else bool(val)
+
+        return fields
+
+    def create(self, request, *args, **kwargs):
+        from api.db_utils import get_db
+        db = get_db()
+        if db is None:
+            return super().create(request, *args, **kwargs)
+
+        col = db['questions_question']
+        if isinstance(request.data, list):
+            if not request.data:
+                return Response([], status=status.HTTP_201_CREATED)
+            docs = []
+            for item in request.data:
+                doc = {'_id': ObjectId()}
+                doc.update(self._prepare_mongo_question_fields(item, partial=False))
+                docs.append(doc)
+            col.insert_many(docs)
+            self._clear_global_caches()
+            return Response([self._serialize_mongo_question(d) for d in docs], status=status.HTTP_201_CREATED)
+
+        doc = {'_id': ObjectId()}
+        doc.update(self._prepare_mongo_question_fields(request.data, partial=False))
+        col.insert_one(doc)
+        self._clear_global_caches()
+        return Response(self._serialize_mongo_question(doc), status=status.HTTP_201_CREATED)
+
+    def update(self, request, *args, **kwargs):
+        from pymongo import ReturnDocument
+        from api.db_utils import get_db
+
+        partial = kwargs.pop('partial', False)
+        db = get_db()
+        if db is None:
+            kwargs['partial'] = partial
+            return super().update(request, *args, **kwargs)
+
+        lookup_url_kwarg = self.lookup_url_kwarg or self.lookup_field
+        pk = self.kwargs.get(lookup_url_kwarg)
+        if not pk:
+            return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if ObjectId.is_valid(str(pk)):
+            oid = ObjectId(str(pk))
+        elif str(pk).isdigit():
+            oid = int(pk)
+        else:
+            oid = pk
+
+        update_fields = self._prepare_mongo_question_fields(request.data, partial=partial)
+        updated_doc = db['questions_question'].find_one_and_update(
+            {'_id': oid},
+            {'$set': update_fields},
+            return_document=ReturnDocument.AFTER,
+        )
+        if updated_doc is None:
+            return Response({'detail': 'Not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        self._clear_global_caches()
+        return Response(self._serialize_mongo_question(updated_doc), status=status.HTTP_200_OK)
 
     def perform_create(self, serializer):
         instance = serializer.save()

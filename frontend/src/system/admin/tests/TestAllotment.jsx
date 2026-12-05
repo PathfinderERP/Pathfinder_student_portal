@@ -16,10 +16,23 @@ const TestAllotment = ({ isOMR = false }) => {
     const { getApiUrl, token } = useAuth();
 
     const [tests, setTests] = useState([]);
-    const [isLoading, setIsLoading] = useState(false);
+    const [totalCount, setTotalCount] = useState(0);
+    const [pageCount, setPageCount] = useState(1);
+    const [isLoading, setIsLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
+    const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
+    const pageCacheRef = useRef(new Map());
+    const abortControllerRef = useRef(null);
+    const latestRequestIdRef = useRef(0);
+
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            setDebouncedSearchTerm(searchTerm);
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [searchTerm]);
 
     // Multi-Select Filters State
     const [sessions, setSessions] = useState([]);
@@ -120,46 +133,127 @@ const TestAllotment = ({ isOMR = false }) => {
         return activeToken ? { headers: { 'Authorization': `Bearer ${activeToken}` } } : {};
     }, [token]);
 
-    const fetchData = useCallback(async (force = false) => {
-        if (!force && tests.length > 0) return;
-        
-        const fetchKey = 'test-allotment-list';
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
-
-        setIsLoading(true);
-        activeFetchKeysRef.current.add(fetchKey);
+    const fetchMasterDropdowns = useCallback(async () => {
         try {
             const apiUrl = getApiUrl();
-            const [testsRes, sessionsRes, targetExamsRes, classesRes, centresRes] = await Promise.all([
-                axios.get(`${apiUrl}/api/tests/${force ? '?refresh=true' : ''}`, getAuthConfig()),
+            const [sessionsRes, targetExamsRes, classesRes, centresRes] = await Promise.all([
                 axios.get(`${apiUrl}/api/master-data/sessions/`, getAuthConfig()).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/target-exams/`, getAuthConfig()).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/classes/`, getAuthConfig()).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/centres/`, getAuthConfig()).catch(() => ({ data: [] })),
             ]);
 
-            const testsData = Array.isArray(testsRes.data) ? testsRes.data : (testsRes.data.results || []);
             const sessionsData = Array.isArray(sessionsRes.data) ? sessionsRes.data : (sessionsRes.data.results || []);
             const targetExamsData = Array.isArray(targetExamsRes.data) ? targetExamsRes.data : (targetExamsRes.data.results || []);
             const classesData = Array.isArray(classesRes.data) ? classesRes.data : (classesRes.data.results || []);
             const centresData = Array.isArray(centresRes.data) ? centresRes.data : (centresRes.data.results || []);
 
-            setTests(testsData);
             setSessions(sessionsData.filter(s => s.is_active !== false));
             setMasterTargetExams(targetExamsData.filter(e => e.is_active !== false));
             setMasterClassLevels(classesData.filter(c => c.is_active !== false));
             setMasterCentres(centresData.filter(c => c.is_active !== false));
-
         } catch (err) {
+            console.error('Failed to fetch filter master data:', err);
+        }
+    }, [getApiUrl, getAuthConfig]);
+
+    const buildQueryParams = useCallback(() => {
+        const params = new URLSearchParams();
+        params.set('page', String(currentPage));
+        params.set('page_size', String(itemsPerPage));
+        params.set('is_omr', isOMR ? 'true' : 'false');
+
+        if (debouncedSearchTerm.trim()) params.set('search', debouncedSearchTerm.trim());
+        if (selectedSessions.length > 0) params.set('sessions', selectedSessions.map(s => s.label).filter(Boolean).join(','));
+        if (selectedTargetExams.length > 0) params.set('target_exams', selectedTargetExams.map(e => e.label).filter(Boolean).join(','));
+        if (selectedClassLevels.length > 0) params.set('class_levels', selectedClassLevels.map(c => c.label).filter(Boolean).join(','));
+        if (selectedCentres.length > 0) params.set('centres', selectedCentres.map(c => String(c.value)).filter(Boolean).join(','));
+
+        const statusVal = selectedStatus?.value || '';
+        if (['allotted', 'not_allotted', 'codes_sent', 'codes_pending'].includes(statusVal)) {
+            params.set('status', statusVal);
+        } else if (statusVal) {
+            params.set('completion', statusVal);
+        }
+        if (startDate) params.set('start_date', startDate);
+        if (endDate) params.set('end_date', endDate);
+        if (dateFilterType && dateFilterType !== 'any') params.set('date_type', dateFilterType);
+        return params;
+    }, [
+        currentPage, itemsPerPage, isOMR, debouncedSearchTerm,
+        selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres,
+        selectedStatus, startDate, endDate, dateFilterType
+    ]);
+
+    const fetchData = useCallback(async (force = false) => {
+        const apiUrl = getApiUrl();
+        const cfg = getAuthConfig();
+        if (!cfg.headers) return;
+
+        if (force) {
+            pageCacheRef.current.clear();
+            fetchMasterDropdowns();
+        }
+
+        const params = buildQueryParams();
+        const cacheKey = params.toString();
+
+        if (!force && pageCacheRef.current.has(cacheKey)) {
+            const cached = pageCacheRef.current.get(cacheKey);
+            setTests(cached.results);
+            setTotalCount(cached.count);
+            setPageCount(cached.totalPages);
+            setIsLoading(false);
+            return;
+        }
+
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        const requestId = ++latestRequestIdRef.current;
+
+        setIsLoading(true);
+        try {
+            const res = await axios.get(
+                `${apiUrl}/api/tests/?${cacheKey}${force ? '&refresh=true' : ''}`,
+                { ...cfg, signal: controller.signal }
+            );
+            if (requestId !== latestRequestIdRef.current) return;
+
+            const respData = res.data;
+            const results = Array.isArray(respData) ? respData : (respData.results || []);
+            const count = typeof respData?.count === 'number' ? respData.count : results.length;
+            const totalPages = typeof respData?.total_pages === 'number'
+                ? Math.max(1, respData.total_pages)
+                : Math.max(1, Math.ceil(count / itemsPerPage));
+
+            pageCacheRef.current.set(cacheKey, { results, count, totalPages });
+            setTests(results);
+            setTotalCount(count);
+            setPageCount(totalPages);
+        } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
+                return;
+            }
             console.error('Failed to fetch data:', err);
         } finally {
-            setIsLoading(false);
-            activeFetchKeysRef.current.delete(fetchKey);
+            if (requestId === latestRequestIdRef.current) {
+                setIsLoading(false);
+            }
         }
-    }, [getApiUrl, getAuthConfig, tests.length]);
+    }, [getApiUrl, getAuthConfig, buildQueryParams, itemsPerPage, fetchMasterDropdowns]);
+
+    useEffect(() => {
+        fetchMasterDropdowns();
+    }, [fetchMasterDropdowns]);
 
     useEffect(() => {
         fetchData();
+    }, [fetchData]);
+
+    useEffect(() => {
         const handleTestsUpdated = () => fetchData(true);
         if (typeof window !== 'undefined') {
             window.addEventListener('tests-updated', handleTestsUpdated);
@@ -565,136 +659,9 @@ const TestAllotment = ({ isOMR = false }) => {
         }),
     }), [isDarkMode]);
 
-    const filteredRecords = useMemo(() => {
-        return tests.filter(t => {
-            // 1. Text Search
-            const searchLower = searchTerm.trim().toLowerCase();
-            const matchesSearch = !searchLower || 
-                t.name?.toLowerCase().includes(searchLower) ||
-                t.code?.toLowerCase().includes(searchLower);
-
-            // 2. Session Multi-Select
-            let matchesSession = true;
-            if (selectedSessions.length > 0) {
-                const selectedVals = selectedSessions.map(s => String(s.value));
-                const selectedLabels = selectedSessions.map(s => s.label);
-                const tSessionId = t.session ? String(t.session) : (t.session_details?.id ? String(t.session_details.id) : null);
-                const tSessionName = t.session_details?.name;
-                const tMultiSessions = Array.isArray(t.sessions) ? t.sessions.map(String) : [];
-                const tMultiDetails = Array.isArray(t.sessions_details) ? t.sessions_details : [];
-
-                matchesSession = selectedVals.includes(tSessionId) ||
-                    (tSessionName && selectedLabels.includes(tSessionName)) ||
-                    tMultiSessions.some(id => selectedVals.includes(id)) ||
-                    tMultiDetails.some(sd => selectedLabels.includes(sd.name) || selectedVals.includes(String(sd.id)));
-            }
-
-            // 3. Target Exam Multi-Select
-            let matchesTargetExam = true;
-            if (selectedTargetExams.length > 0) {
-                const selectedVals = selectedTargetExams.map(e => String(e.value));
-                const selectedLabels = selectedTargetExams.map(e => e.label.toLowerCase());
-                const tTargetExams = Array.isArray(t.target_exams) ? t.target_exams.map(String) : [];
-                const tTargetDetails = Array.isArray(t.target_exam_details) ? t.target_exam_details : [];
-
-                matchesTargetExam = tTargetExams.some(id => selectedVals.includes(id)) ||
-                    tTargetDetails.some(ed => selectedLabels.includes((ed.name || '').toLowerCase()) || selectedVals.includes(String(ed.id)));
-            }
-
-            // 4. Class Level Multi-Select
-            let matchesClassLevel = true;
-            if (selectedClassLevels.length > 0) {
-                const selectedVals = selectedClassLevels.map(c => String(c.value));
-                const selectedLabels = selectedClassLevels.map(c => c.label.toLowerCase());
-                const tClassId = t.class_level ? String(t.class_level) : (t.class_level_details?.id ? String(t.class_level_details.id) : null);
-                const tClassName = t.class_level_details?.name;
-                const tMultiClasses = Array.isArray(t.class_levels) ? t.class_levels.map(String) : [];
-                const tMultiDetails = Array.isArray(t.class_levels_details) ? t.class_levels_details : [];
-
-                matchesClassLevel = selectedVals.includes(tClassId) ||
-                    (tClassName && selectedLabels.includes(tClassName.toLowerCase())) ||
-                    tMultiClasses.some(id => selectedVals.includes(id)) ||
-                    tMultiDetails.some(cd => selectedLabels.includes((cd.name || '').toLowerCase()) || selectedVals.includes(String(cd.id)));
-            }
-
-            // 5. Centre Multi-Select
-            let matchesCentres = true;
-            if (selectedCentres.length > 0) {
-                const selectedCentreIds = selectedCentres.map(c => String(c.value));
-                const tCentres = Array.isArray(t.centres) ? t.centres.map(String) : [];
-                matchesCentres = selectedCentreIds.some(id => tCentres.includes(id));
-            }
-
-            // 6. Status & State Filter
-            let matchesStatus = true;
-            const statusVal = selectedStatus?.value;
-            if (statusVal === 'completed') {
-                matchesStatus = Boolean(t.is_completed);
-            } else if (statusVal === 'live') {
-                matchesStatus = Boolean(t.is_running) && !t.is_completed;
-            } else if (statusVal === 'scheduled') {
-                matchesStatus = Boolean(t.has_schedule) && !t.is_running && !t.is_over && !t.is_completed;
-            } else if (statusVal === 'not_scheduled') {
-                matchesStatus = (t.centres_count || 0) > 0 && !t.has_schedule && !t.is_completed;
-            } else if (statusVal === 'ended') {
-                matchesStatus = Boolean(t.is_over) && !t.is_completed;
-            } else if (statusVal === 'not_allotted') {
-                matchesStatus = (t.centres_count || 0) === 0;
-            } else if (statusVal === 'allotted') {
-                matchesStatus = (t.centres_count || 0) > 0;
-            } else if (statusVal === 'codes_sent') {
-                matchesStatus = (t.codes_sent_count || 0) > 0;
-            } else if (statusVal === 'codes_pending') {
-                matchesStatus = (t.centres_count || 0) > 0 && (t.codes_sent_count || 0) < (t.centres_count || 0);
-            }
-
-            // 7. OMR filter
-            let matchesOMR = true;
-            const examTypeName = t.exam_type_details?.name?.toLowerCase() || '';
-            const isOMRTest = examTypeName.includes('omr') || Boolean(t.is_omr_based);
-            if (isOMR) {
-                matchesOMR = isOMRTest;
-            } else {
-                matchesOMR = !isOMRTest;
-            }
-
-            // 8. Date Range Filter
-            let matchesDateRange = true;
-            if (startDate || endDate) {
-                const startTs = startDate ? new Date(`${startDate}T00:00:00`).getTime() : null;
-                const endTs = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : null;
-
-                const testStartTs = t.start_time ? new Date(t.start_time).getTime() : null;
-                const testEndTs = t.end_time ? new Date(t.end_time).getTime() : null;
-                const testCreatedTs = t.created_at ? new Date(t.created_at).getTime() : null;
-
-                const hasSchedule = Boolean(testStartTs || testEndTs);
-
-                // Schedule overlap: test interval intersects with filter interval
-                const scheduleMatches = hasSchedule && (
-                    (!startTs || (testEndTs ? testEndTs >= startTs : testStartTs >= startTs)) &&
-                    (!endTs || (testStartTs ? testStartTs <= endTs : testEndTs <= endTs))
-                );
-
-                // Creation date match
-                const createdMatches = Boolean(testCreatedTs) && (
-                    (!startTs || testCreatedTs >= startTs) &&
-                    (!endTs || testCreatedTs <= endTs)
-                );
-
-                if (dateFilterType === 'schedule') {
-                    matchesDateRange = scheduleMatches;
-                } else if (dateFilterType === 'created') {
-                    matchesDateRange = createdMatches;
-                } else {
-                    // 'any': match schedule overlap if scheduled, or created if unscheduled, or either
-                    matchesDateRange = hasSchedule ? (scheduleMatches || createdMatches) : createdMatches;
-                }
-            }
-
-            return matchesSearch && matchesSession && matchesTargetExam && matchesClassLevel && matchesCentres && matchesStatus && matchesOMR && matchesDateRange;
-        });
-    }, [tests, searchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedStatus, isOMR, startDate, endDate, dateFilterType]);
+    // Server-side filtered & paginated
+    const filteredRecords = tests;
+    const currentTests = tests;
 
     const activeFiltersCount = useMemo(() => {
         let count = 0;
@@ -725,9 +692,6 @@ const TestAllotment = ({ isOMR = false }) => {
     useEffect(() => {
         setCurrentPage(1);
     }, [searchTerm, startDate, endDate, dateFilterType, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedStatus]);
-
-    const pageCount = Math.ceil(filteredRecords.length / itemsPerPage);
-    const currentTests = filteredRecords.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
     // Show Centre Details Page if view is 'details'
     if (view === 'details' && selectedTestForDetails) {
@@ -992,7 +956,7 @@ const TestAllotment = ({ isOMR = false }) => {
                 <div className={`mt-4 flex flex-wrap items-center justify-between gap-3 text-xs font-semibold pt-3 border-t ${isDarkMode ? 'text-slate-400 border-white/5' : 'text-slate-600 border-slate-100'}`}>
                     <div className="flex items-center gap-2 flex-wrap">
                         <SlidersHorizontal size={14} className="text-orange-500" />
-                        <span>Showing <strong className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{filteredRecords.length}</strong> of <strong className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{tests.length}</strong> tests</span>
+                        <span>Showing <strong className={`font-bold ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{totalCount}</strong> matching tests</span>
                         
                         {(startDate || endDate) && (
                             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[4px] text-[10px] font-black uppercase tracking-wider bg-orange-500/10 text-orange-500 border border-orange-500/20">
@@ -1156,7 +1120,7 @@ const TestAllotment = ({ isOMR = false }) => {
                 </div>
 
                 {/* Pagination Footer */}
-                {filteredRecords.length > 0 && (
+                {totalCount > 0 && (
                     <div className={`px-8 py-5 border-t flex flex-col sm:flex-row justify-between items-center gap-6 ${isDarkMode ? 'bg-white/5 border-white/5' : 'bg-slate-50/50 border-slate-100'}`}>
                         <div className="flex items-center gap-8">
                             <div className="flex items-center gap-3">
@@ -1170,7 +1134,7 @@ const TestAllotment = ({ isOMR = false }) => {
                                 </select>
                             </div>
                             <div className={`text-[10px] font-black uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-                                Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, filteredRecords.length)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{filteredRecords.length}</span> results
+                                Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, totalCount)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{totalCount}</span> results
                             </div>
                         </div>
 

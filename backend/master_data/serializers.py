@@ -213,12 +213,21 @@ class LibraryItemSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
+        # Re-use evaluated relations once instead of querying M2M tables twice
+        prefetch = getattr(instance, '_prefetched_objects_cache', {})
+        sessions_list = prefetch['sessions'] if 'sessions' in prefetch else list(instance.sessions.all())
+        class_levels_list = prefetch['class_levels'] if 'class_levels' in prefetch else list(instance.class_levels.all())
+        target_exams_list = prefetch['target_exams'] if 'target_exams' in prefetch else list(instance.target_exams.all())
+
         if 'sessions' in ret:
-            ret['sessions'] = [str(s.pk) for s in instance.sessions.all()]
+            ret['sessions'] = [str(s.pk) for s in sessions_list]
         if 'class_levels' in ret:
-            ret['class_levels'] = [str(cl.pk) for cl in instance.class_levels.all()]
+            ret['class_levels'] = [str(cl.pk) for cl in class_levels_list]
         if 'target_exams' in ret:
-            ret['target_exams'] = [str(te.pk) for te in instance.target_exams.all()]
+            ret['target_exams'] = [str(te.pk) for te in target_exams_list]
+        ret['session_names'] = [s.name for s in sessions_list]
+        ret['class_level_names'] = [cl.name for cl in class_levels_list]
+        ret['target_exam_names'] = [te.name for te in target_exams_list]
             
         # Explicitly deduplicate resources to fix potential DB/Serialization duplication issues
         for resource_key in ['videos', 'pdfs', 'dpps']:
@@ -235,16 +244,13 @@ class LibraryItemSerializer(serializers.ModelSerializer):
         return ret
 
     def get_session_names(self, obj):
-        try: return [s.name for s in obj.sessions.all()]
-        except: return []
+        return []
 
     def get_target_exam_names(self, obj):
-        try: return [te.name for te in obj.target_exams.all()]
-        except: return []
+        return []
 
     def get_class_level_names(self, obj):
-        try: return [cl.name for cl in obj.class_levels.all()]
-        except: return []
+        return []
 
     def get_questions_count(self, obj):
         try:

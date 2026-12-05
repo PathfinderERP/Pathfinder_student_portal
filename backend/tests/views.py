@@ -794,6 +794,207 @@ class TestViewSet(viewsets.ModelViewSet):
     # Local burst protection for TestViewSet
     _local_cache = {}
 
+    @staticmethod
+    def _filter_and_paginate_admin_tests(data_items, request):
+        from datetime import datetime
+        from django.utils.dateparse import parse_datetime
+
+        params = request.query_params
+        search_lower = (params.get('search') or '').strip().lower()
+        sessions_raw = params.get('sessions', '')
+        selected_sessions = {s.strip().lower() for s in sessions_raw.split(',') if s.strip()} if sessions_raw else set()
+        targets_raw = params.get('target_exams', '')
+        selected_targets = {t.strip().lower() for t in targets_raw.split(',') if t.strip()} if targets_raw else set()
+        classes_raw = params.get('class_levels', '')
+        selected_classes = {c.strip().lower() for c in classes_raw.split(',') if c.strip()} if classes_raw else set()
+        centres_raw = params.get('centres', '')
+        selected_centres = {c.strip() for c in centres_raw.split(',') if c.strip()} if centres_raw else set()
+        status_val = (params.get('status') or '').strip().lower()
+        completion_val = (params.get('completion') or '').strip().lower()
+        is_omr_param = params.get('is_omr')
+        start_date = (params.get('start_date') or '').strip()
+        end_date = (params.get('end_date') or '').strip()
+        date_type = (params.get('date_type') or 'any').strip().lower()
+        has_reflections = str(params.get('has_reflections', '')).lower() == 'true'
+
+        reflection_counts = None
+        if has_reflections:
+            from django.core.cache import cache
+            from api.db_utils import get_db
+            reflection_counts = cache.get('tests_with_reflections_counts')
+            if reflection_counts is None:
+                reflection_counts = {}
+                db = get_db()
+                if db is not None:
+                    try:
+                        pipeline = [
+                            {'$match': {'has_reflections': True}},
+                            {'$project': {'test_id': 1, '_id': 0}},
+                            {'$group': {'_id': '$test_id', 'student_count': {'$sum': 1}}},
+                        ]
+                        for r in db['tests_testsubmission'].aggregate(pipeline, maxTimeMS=4000):
+                            if r.get('_id') is not None:
+                                reflection_counts[str(r['_id'])] = r.get('student_count', 0)
+                        cache.set('tests_with_reflections_counts', reflection_counts, 120)
+                    except Exception:
+                        reflection_counts = {}
+
+        def _parse_ts(val):
+            if not val:
+                return None
+            try:
+                dt = parse_datetime(str(val))
+                if dt is None:
+                    dt = datetime.fromisoformat(str(val).replace('Z', '+00:00'))
+                if dt.tzinfo is not None:
+                    dt = dt.replace(tzinfo=None)
+                return dt.timestamp()
+            except Exception:
+                return None
+
+        start_ts = None
+        end_ts = None
+        if start_date:
+            try:
+                start_ts = datetime.strptime(start_date, '%Y-%m-%d').timestamp()
+            except ValueError:
+                pass
+        if end_date:
+            try:
+                end_ts = datetime.strptime(f"{end_date} 23:59:59", '%Y-%m-%d %H:%M:%S').timestamp() + 0.999
+            except ValueError:
+                pass
+
+        filtered = []
+        for t in data_items:
+            if search_lower:
+                name_l = (t.get('name') or '').lower()
+                code_l = (t.get('code') or '').lower()
+                if search_lower not in name_l and search_lower not in code_l:
+                    continue
+
+            if selected_sessions:
+                t_sess = ((t.get('session_details') or {}).get('name') or '').lower()
+                multi_sess = [(sd.get('name') or '').lower() for sd in (t.get('sessions_details') or [])]
+                if t_sess not in selected_sessions and not any(ms in selected_sessions for ms in multi_sess):
+                    continue
+
+            if selected_targets:
+                te_raw = t.get('target_exam_details')
+                t_te_list = []
+                if isinstance(te_raw, dict) and te_raw.get('name'):
+                    t_te_list.append(te_raw['name'].lower())
+                elif isinstance(te_raw, list):
+                    t_te_list.extend([(ed.get('name') or '').lower() for ed in te_raw if isinstance(ed, dict)])
+                if not any(x in selected_targets for x in t_te_list):
+                    continue
+
+            if selected_classes:
+                t_cls = ((t.get('class_level_details') or {}).get('name') or '').lower()
+                multi_cls = [(cd.get('name') or '').lower() for cd in (t.get('class_levels_details') or [])]
+                if t_cls not in selected_classes and not any(mc in selected_classes for mc in multi_cls):
+                    continue
+
+            if selected_centres:
+                t_centres = {str(c) for c in (t.get('centres') or [])}
+                if not (selected_centres & t_centres):
+                    continue
+
+            if status_val:
+                c_count = t.get('centres_count') or 0
+                sent_count = t.get('codes_sent_count') or 0
+                if status_val == 'allotted' and not (c_count > 0):
+                    continue
+                elif status_val == 'not_allotted' and not (c_count == 0):
+                    continue
+                elif status_val == 'codes_sent' and not (sent_count > 0):
+                    continue
+                elif status_val == 'codes_pending' and not (c_count > 0 and sent_count < c_count):
+                    continue
+
+            if completion_val:
+                is_comp = bool(t.get('is_completed'))
+                is_run = bool(t.get('is_running'))
+                is_ov = bool(t.get('is_over'))
+                has_sch = bool(t.get('has_schedule'))
+                c_count = t.get('centres_count') or 0
+                if completion_val == 'completed' and not is_comp:
+                    continue
+                elif completion_val == 'in_progress' and is_comp:
+                    continue
+                elif completion_val == 'live' and not (is_run and not is_comp):
+                    continue
+                elif completion_val == 'scheduled' and not (has_sch and not is_run and not is_ov and not is_comp):
+                    continue
+                elif completion_val == 'not_scheduled' and not (c_count > 0 and not has_sch and not is_comp):
+                    continue
+                elif completion_val == 'ended' and not (is_ov and not is_comp):
+                    continue
+                elif completion_val == 'not_allotted' and not (c_count == 0 and not is_comp):
+                    continue
+
+            if is_omr_param is not None and is_omr_param != '':
+                want_omr = str(is_omr_param).lower() == 'true'
+                et_name = ((t.get('exam_type_details') or {}).get('name') or '').lower()
+                is_omr_test = ('omr' in et_name) or bool(t.get('is_omr_based'))
+                if want_omr != is_omr_test:
+                    continue
+
+            if start_ts is not None or end_ts is not None:
+                t_start = _parse_ts(t.get('start_time'))
+                t_end = _parse_ts(t.get('end_time'))
+                t_created = _parse_ts(t.get('created_at'))
+                has_sch = bool(t_start or t_end)
+                sch_match = has_sch and (
+                    (start_ts is None or (t_end >= start_ts if t_end is not None else t_start >= start_ts)) and
+                    (end_ts is None or (t_start <= end_ts if t_start is not None else t_end <= end_ts))
+                )
+                cre_match = (t_created is not None) and (
+                    (start_ts is None or t_created >= start_ts) and
+                    (end_ts is None or t_created <= end_ts)
+                )
+                if date_type == 'schedule':
+                    if not sch_match:
+                        continue
+                elif date_type == 'created':
+                    if not cre_match:
+                        continue
+                else:
+                    if not ((sch_match or cre_match) if has_sch else cre_match):
+                        continue
+
+            if has_reflections:
+                rc = (reflection_counts or {}).get(str(t.get('id')), 0)
+                if rc <= 0:
+                    continue
+                t = {**t, 'reflection_count': rc}
+
+            filtered.append(t)
+
+        try:
+            page_num = max(1, int(params.get('page', 1)))
+        except (TypeError, ValueError):
+            page_num = 1
+        try:
+            page_size = min(200, max(1, int(params.get('page_size', 10))))
+        except (TypeError, ValueError):
+            page_size = 10
+
+        total_count = len(filtered)
+        total_pages = max(1, (total_count + page_size - 1) // page_size) if total_count > 0 else 1
+        if page_num > total_pages:
+            page_num = total_pages
+        start = (page_num - 1) * page_size
+        results = filtered[start:start + page_size]
+
+        return {
+            'count': total_count,
+            'page': page_num,
+            'page_size': page_size,
+            'total_pages': total_pages,
+            'results': results,
+        }
+
     def list(self, request, *args, **kwargs):
         # Cache the test list for staff users (admin panel) to avoid heavy student count queries
         from django.core.cache import cache
@@ -849,12 +1050,16 @@ class TestViewSet(viewsets.ModelViewSet):
             # 1. Burst protection (Local memory)
             local_entry = self.__class__._local_cache.get(cache_key)
             if local_entry and (now - local_entry['time'] < 5):
+                if 'page' in request.query_params:
+                    return Response(self._filter_and_paginate_admin_tests(local_entry['data'], request))
                 return Response(local_entry['data'])
 
             # 2. Redis/Cache
             cached_data = cache.get(cache_key)
             if cached_data:
                 self.__class__._local_cache[cache_key] = {'data': cached_data, 'time': now}
+                if 'page' in request.query_params:
+                    return Response(self._filter_and_paginate_admin_tests(cached_data, request))
                 return Response(cached_data)
         
         # Inject pre-fetched submissions into context
@@ -1080,6 +1285,9 @@ class TestViewSet(viewsets.ModelViewSet):
         # Cache the assembled list response
         cache.set("admin_test_list", data_items, 1800)
         self.__class__._local_cache["admin_test_list"] = {'data': data_items, 'time': now}
+
+        if 'page' in request.query_params:
+            return Response(self._filter_and_paginate_admin_tests(data_items, request))
 
         return response
 
@@ -1668,6 +1876,53 @@ class TestViewSet(viewsets.ModelViewSet):
                 'status': 'Submitted' if sub and sub.get('is_finalized') else ('In Progress' if sub else 'Available'),
                 'allow_resume': sub.get('allow_resume', False) if sub else False,
                 'is_finalized': sub.get('is_finalized', False) if sub else False
+            })
+
+        if 'page' in request.query_params:
+            attempted_count = sum(1 for row in data if (row.get('status') or '').strip().lower() != 'available')
+            status_filter = (request.query_params.get('status') or '').strip().lower()
+            search_q = (request.query_params.get('search') or '').strip().lower()
+
+            filtered_subs = data
+            if status_filter == 'attempted':
+                filtered_subs = [r for r in filtered_subs if (r.get('status') or '').strip().lower() != 'available']
+            elif status_filter == 'not_attempted':
+                filtered_subs = [r for r in filtered_subs if (r.get('status') or '').strip().lower() == 'available']
+            elif status_filter == 'in_progress':
+                filtered_subs = [r for r in filtered_subs if (r.get('status') or '').strip().lower() == 'in progress']
+
+            if search_q:
+                filtered_subs = [
+                    r for r in filtered_subs
+                    if search_q in (r.get('student_name') or '').lower()
+                    or search_q in (r.get('email') or '').lower()
+                    or search_q in (r.get('enroll_number') or '').lower()
+                    or search_q in (r.get('username') or '').lower()
+                ]
+
+            try:
+                page_num = max(1, int(request.query_params.get('page', 1)))
+            except (TypeError, ValueError):
+                page_num = 1
+            try:
+                page_size = min(200, max(1, int(request.query_params.get('page_size', 15))))
+            except (TypeError, ValueError):
+                page_size = 15
+
+            total_count = len(filtered_subs)
+            total_pages = max(1, (total_count + page_size - 1) // page_size) if total_count > 0 else 1
+            if page_num > total_pages:
+                page_num = total_pages
+            start = (page_num - 1) * page_size
+            return Response({
+                'allotted_sections': [],
+                'data': filtered_subs[start:start + page_size],
+                'count': total_count,
+                'page': page_num,
+                'page_size': page_size,
+                'total_pages': total_pages,
+                'attempted_count': attempted_count,
+                'total_all': len(data),
             })
 
         return Response({'allotted_sections': [], 'data': data})

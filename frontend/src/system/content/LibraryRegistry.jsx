@@ -349,6 +349,9 @@ const CustomSelect = ({ label, options, value, onChange, placeholder, isDarkMode
     );
 };
 
+// Module-level cache for instant Library tab re-entry
+let globalLibraryCache = null;
+
 const LibraryRegistry = () => {
     const { isDarkMode } = useTheme();
     const { getApiUrl, token, loading: authLoading } = useAuth();
@@ -409,7 +412,7 @@ const LibraryRegistry = () => {
 
     const [isEditModalOpen, setIsEditModalOpen] = useState(false);
     const [selectedItemForEdit, setSelectedItemForEdit] = useState(null);
-    const [isLoading, setIsLoading] = useState(true);
+    const [isLoading, setIsLoading] = useState(() => !globalLibraryCache);
     const [isActionLoading, setIsActionLoading] = useState(false);
     const [uploadProgress, setUploadProgress] = useState(0);
     const [thumbnailError, setThumbnailError] = useState(null);
@@ -473,7 +476,7 @@ const LibraryRegistry = () => {
     });
     const [sortOrder, setSortOrder] = useState('chapter'); // chapter, newest, oldest, az, za
 
-    const [libraryItems, setLibraryItems] = useState([]);
+    const [libraryItems, setLibraryItems] = useState(() => globalLibraryCache || []);
 
     const [newItem, setNewItem] = useState({
         multi_pdfs: [], // Array of { name, description, file: File, thumbnail: File | null }
@@ -540,7 +543,9 @@ const LibraryRegistry = () => {
 
     const fetchLibraryItems = useCallback(async (forceRefresh = false) => {
         if (authLoading) return;
-        setIsLoading(true);
+        if (!globalLibraryCache || forceRefresh) {
+            setIsLoading(true);
+        }
         try {
             const apiUrl = getApiUrl();
             const config = token ? { 
@@ -551,6 +556,7 @@ const LibraryRegistry = () => {
             // Library items can be paginated {results: []} or a simple array
             const data = response.data;
             const itemsList = Array.isArray(data) ? data : (data.results || data.library || []);
+            globalLibraryCache = itemsList;
             setLibraryItems(itemsList);
             if (forceRefresh) toast.success("Data refreshed from server");
         } catch (error) {
@@ -898,6 +904,7 @@ const LibraryRegistry = () => {
             setIsAddModalOpen(false);
             resetForm();
             setTopicDataMap({});
+            globalLibraryCache = null;
             fetchLibraryItems();
         } catch (err) {
             console.error(err);
@@ -1192,6 +1199,7 @@ const LibraryRegistry = () => {
             setIsEditModalOpen(false);
             setSelectedItemForEdit(null);
             resetForm();
+            globalLibraryCache = null;
             fetchLibraryItems();
         } catch (error) {
             console.error("Failed to update item", error);
@@ -1215,6 +1223,7 @@ const LibraryRegistry = () => {
                 headers: token ? { 'Authorization': `Bearer ${token}` } : {}
             });
             toast.success("Item deleted successfully");
+            globalLibraryCache = null;
             fetchLibraryItems();
         } catch (error) {
             console.error("Failed to delete item", error);
@@ -1431,6 +1440,11 @@ const LibraryRegistry = () => {
         };
     }, [filteredItems]);
 
+    // Reset to page 1 when filters, search, or sort changes
+    useEffect(() => {
+        setCurrentPage(1);
+    }, [searchQuery, activeFilters, sortOrder]);
+
     // Pagination logic
     const totalPages = Math.ceil(filteredItems.length / itemsPerPage);
     const paginatedItems = useMemo(() => {
@@ -1531,7 +1545,7 @@ const LibraryRegistry = () => {
                                 />
                             </div>
                             <button
-                                onClick={() => { fetchLibraryItems(true); fetchMasterData(); }}
+                                onClick={() => { fetchLibraryItems(true); fetchMasterData(true); }}
                                 className={`p-4 rounded-[5px] transition-colors ${isDarkMode ? 'bg-white/5 hover:bg-white/10 text-[#E67E22] border border-white/5' : 'bg-[#E67E22]/10 hover:bg-[#E67E22]/20 text-[#E67E22] border border-[#E67E22]/20'}`}
                                 title="Force Refresh from Server"
                             >
@@ -3035,6 +3049,8 @@ const LibraryRegistry = () => {
                                             <img
                                                 src={selectedItemForView.thumbnail}
                                                 alt={selectedItemForView.name}
+                                                loading="lazy"
+                                                decoding="async"
                                                 className="w-full h-full object-contain"
                                             />
                                         ) : selectedItemForView.video_link && getYouTubeThumbnail(selectedItemForView.video_link) ? (
@@ -3042,6 +3058,8 @@ const LibraryRegistry = () => {
                                                 <img
                                                     src={getYouTubeThumbnail(selectedItemForView.video_link)}
                                                     alt={selectedItemForView.name}
+                                                    loading="lazy"
+                                                    decoding="async"
                                                     className="w-full h-full object-contain"
                                                 />
                                                 <div className="absolute inset-0 flex items-center justify-center text-white shadow-2xl">
@@ -3059,6 +3077,8 @@ const LibraryRegistry = () => {
                                             <img
                                                 src={'https://via.placeholder.com/100x130?text=NO+IMAGE'}
                                                 alt={selectedItemForView.name}
+                                                loading="lazy"
+                                                decoding="async"
                                                 className="w-full h-full object-contain"
                                             />
                                         )}

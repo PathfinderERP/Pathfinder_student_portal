@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { FileSearch, Search, RefreshCw, Users, BarChart3, FileText, Eye, ChevronLeft, ChevronRight, Filter, Layers, Loader2, Zap, AlertTriangle, X, ShieldAlert } from 'lucide-react';
 import { useTheme } from '../../../context/ThemeContext';
 import { useAuth } from '../../../context/AuthContext';
@@ -24,7 +24,11 @@ const TestResult = ({ isOMR = false }) => {
 
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
+    const [totalCount, setTotalCount] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
     const [isLoading, setIsLoading] = useState(true);
+    const pageCacheRef = useRef({});
+    const testsAbortRef = useRef(null);
     const [selectedAnalysisTest, setSelectedAnalysisTest] = useState(null); // { id, name }
     const [selectedStudentVsQuestionTest, setSelectedStudentVsQuestionTest] = useState(null); // { id, name }
     const [selectedTestForResult, setSelectedTestForResult] = useState(null);
@@ -36,6 +40,7 @@ const TestResult = ({ isOMR = false }) => {
     const {
         searchTerm,
         setSearchTerm,
+        debouncedSearchTerm,
         selectedSessions,
         setSelectedSessions,
         selectedTargetExams,
@@ -54,6 +59,7 @@ const TestResult = ({ isOMR = false }) => {
         filteredRecords: filteredTests,
         activeFiltersCount,
         handleClearAllFilters,
+        buildQueryParams,
     } = useTestFilters({
         tests,
         masterSessions,
@@ -62,42 +68,95 @@ const TestResult = ({ isOMR = false }) => {
         masterCentres,
         isOMR,
         includeAllotmentStatus: false,
+        serverPaginated: true,
     });
 
-    const fetchTests = async (force = false) => {
-        const fetchKey = 'test-list';
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
-
-        if (!force && tests.length === 0) setIsLoading(true);
-        activeFetchKeysRef.current.add(fetchKey);
+    const fetchMasterDropdowns = useCallback(async () => {
         try {
             const apiUrl = getApiUrl();
             const authHeader = { headers: { Authorization: `Bearer ${token}` } };
-            const [testsRes, sessionsRes, targetExamsRes, classesRes, centresRes] = await Promise.all([
-                axios.get(`${apiUrl}/api/tests/${force ? '?refresh=true' : ''}`, authHeader),
+            const [sessionsRes, targetExamsRes, classesRes, centresRes] = await Promise.all([
                 axios.get(`${apiUrl}/api/master-data/sessions/`, authHeader).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/target-exams/`, authHeader).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/classes/`, authHeader).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/centres/`, authHeader).catch(() => ({ data: [] })),
             ]);
 
-            setTests(Array.isArray(testsRes.data) ? testsRes.data : (testsRes.data.results || []));
             setMasterSessions(Array.isArray(sessionsRes.data) ? sessionsRes.data : (sessionsRes.data.results || []));
             setMasterTargetExams(Array.isArray(targetExamsRes.data) ? targetExamsRes.data : (targetExamsRes.data.results || []));
             setMasterClassLevels(Array.isArray(classesRes.data) ? classesRes.data : (classesRes.data.results || []));
             setMasterCentres(Array.isArray(centresRes.data) ? centresRes.data : (centresRes.data.results || []));
         } catch (err) {
+            console.error('Error fetching master dropdowns:', err);
+        }
+    }, [getApiUrl, token]);
+
+    const fetchTests = useCallback(async (force = false, silent = false) => {
+        const params = buildQueryParams(currentPage, itemsPerPage, force ? { refresh: 'true' } : {});
+        const cacheKey = params.toString();
+
+        if (force) {
+            pageCacheRef.current = {};
+            if (!silent) setIsLoading(true);
+        } else if (pageCacheRef.current[cacheKey]) {
+            const cached = pageCacheRef.current[cacheKey];
+            setTests(cached.results);
+            setTotalCount(cached.count);
+            setTotalPages(cached.totalPages);
+            setIsLoading(false);
+            return;
+        } else {
+            if (!silent) setIsLoading(true);
+        }
+
+        if (testsAbortRef.current) {
+            testsAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        testsAbortRef.current = controller;
+
+        try {
+            const apiUrl = getApiUrl();
+            const res = await axios.get(`${apiUrl}/api/tests/?${cacheKey}`, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: controller.signal,
+            });
+            const payload = res.data;
+            const list = Array.isArray(payload) ? payload : (payload.results || []);
+            const count = Array.isArray(payload) ? payload.length : (payload.count ?? list.length);
+            const pages = Array.isArray(payload) ? Math.max(1, Math.ceil(list.length / itemsPerPage)) : (payload.total_pages ?? Math.max(1, Math.ceil(count / itemsPerPage)));
+
+            if (!force) {
+                pageCacheRef.current[cacheKey] = { results: list, count, totalPages: pages };
+            } else {
+                const cleanParams = buildQueryParams(currentPage, itemsPerPage);
+                pageCacheRef.current[cleanParams.toString()] = { results: list, count, totalPages: pages };
+            }
+
+            setTests(list);
+            setTotalCount(count);
+            setTotalPages(pages);
+        } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
             console.error('Error fetching tests:', err);
         } finally {
             setIsLoading(false);
-            activeFetchKeysRef.current.delete(fetchKey);
         }
-    };
+    }, [buildQueryParams, currentPage, itemsPerPage, getApiUrl, token]);
+
+    useEffect(() => {
+        fetchMasterDropdowns();
+    }, [fetchMasterDropdowns]);
 
     useEffect(() => {
         fetchTests();
+    }, [fetchTests]);
 
-        const handleTestsUpdated = () => fetchTests(true);
+    useEffect(() => {
+        const handleTestsUpdated = () => {
+            pageCacheRef.current = {};
+            fetchTests(true, true);
+        };
         if (typeof window !== 'undefined') {
             window.addEventListener('tests-updated', handleTestsUpdated);
         }
@@ -105,25 +164,26 @@ const TestResult = ({ isOMR = false }) => {
             if (typeof window !== 'undefined') {
                 window.removeEventListener('tests-updated', handleTestsUpdated);
             }
+            testsAbortRef.current?.abort();
         };
-    }, []);
+    }, [fetchTests]);
 
     // Smart Auto-Refresh logic
     useEffect(() => {
         if (!isAutoRefresh || isLoading) return;
         const interval = setInterval(() => {
-            fetchTests();
+            fetchTests(true, true);
         }, 30000); // 30 seconds
         return () => clearInterval(interval);
-    }, [isAutoRefresh, isLoading]);
+    }, [isAutoRefresh, isLoading, fetchTests]);
 
-    // Reset page on filter change
+    // Reset page on filter or page size change
     useEffect(() => {
         setCurrentPage(1);
-    }, [searchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedCompletion]);
+    }, [debouncedSearchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedCompletion, itemsPerPage]);
 
-    const pageCount = Math.ceil(filteredTests.length / itemsPerPage);
-    const currentTests = filteredTests.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+    const pageCount = Math.max(1, totalPages);
+    const currentTests = tests;
 
     // Drag to Scroll Logic
     const tableContainerRef = useRef(null);
@@ -270,8 +330,8 @@ const TestResult = ({ isOMR = false }) => {
                 setSelectedCompletion={setSelectedCompletion}
                 activeFiltersCount={activeFiltersCount}
                 onClearAll={handleClearAllFilters}
-                totalCount={tests.length}
-                filteredCount={filteredTests.length}
+                totalCount={totalCount}
+                filteredCount={totalCount}
                 isDarkMode={isDarkMode}
                 headerTitle="Test Result Directory"
                 headerSubtitle="Browse published evaluations, scoreboards, and section analytics"
@@ -450,7 +510,7 @@ const TestResult = ({ isOMR = false }) => {
                 </div>
 
                 {/* Pagination Footer */}
-                {filteredTests.length > 0 && (
+                {totalCount > 0 && (
                     <div className={`px-8 py-5 border-t flex flex-col sm:flex-row justify-between items-center gap-6 ${isDarkMode ? 'bg-white/5 border-white/5' : 'bg-slate-50/50 border-slate-100'}`}>
                         <div className="flex items-center gap-8">
                             <div className="flex items-center gap-3">
@@ -464,7 +524,7 @@ const TestResult = ({ isOMR = false }) => {
                                 </select>
                             </div>
                             <div className={`text-[10px] font-black uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-600'}`}>
-                                Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, filteredTests.length)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{filteredTests.length}</span> results
+                                Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, totalCount)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{totalCount}</span> results
                             </div>
                         </div>
 

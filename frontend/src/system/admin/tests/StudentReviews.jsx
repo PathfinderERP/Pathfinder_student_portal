@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Search, RefreshCw, Users, FileText, ChevronLeft, ChevronRight, MessageSquare, ArrowLeft, CheckCircle, XCircle, ChevronDown, ChevronUp, Download } from 'lucide-react';
 import { useTheme } from '../../../context/ThemeContext';
 import { useAuth } from '../../../context/AuthContext';
@@ -15,9 +15,13 @@ const StudentReviews = ({ isOMR = false }) => {
     const [selectedSession, setSelectedSession] = useState('all');
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
+    const [totalCount, setTotalCount] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
     const [isLoading, setIsLoading] = useState(true);
     const [isSyncing, setIsSyncing] = useState(false);
     const [reflectionCounts, setReflectionCounts] = useState({});
+    const pageCacheRef = useRef({});
+    const testsAbortRef = useRef(null);
     
     const [viewMode, setViewMode] = useState('TESTS'); // 'TESTS', 'REVIEWS'
     const [selectedTest, setSelectedTest] = useState(null);
@@ -57,77 +61,106 @@ const StudentReviews = ({ isOMR = false }) => {
         return grouped;
     }, [reviews]);
 
-    const fetchTests = async (forceRefresh = false, silent = false) => {
-        const fetchKey = 'test-list';
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
-
-        if (forceRefresh) setIsSyncing(true);
-        else if (tests.length === 0) setIsLoading(true);
-
-        activeFetchKeysRef.current.add(fetchKey);
+    const fetchReflectionCounts = useCallback(async () => {
         try {
             const apiUrl = getApiUrl();
-            const [res, refRes] = await Promise.all([
-                axios.get(`${apiUrl}/api/tests/${forceRefresh ? '?refresh=true' : ''}`, {
-                    headers: { Authorization: `Bearer ${token}` }
-                }),
-                axios.get(`${apiUrl}/api/tests/with_reflections/`, {
-                    headers: { Authorization: `Bearer ${token}` }
-                }).catch(() => ({ data: { test_ids: [] } }))
-            ]);
-            
-            const data = Array.isArray(res.data) ? res.data : (res.data.results || []);
-            setTests(data);
+            const refRes = await axios.get(`${apiUrl}/api/tests/with_reflections/`, {
+                headers: { Authorization: `Bearer ${token}` }
+            });
             setReflectionCounts(refRes.data.tests || {});
-            
+        } catch {
+            // Non-blocking fallback
+        }
+    }, [getApiUrl, token]);
+
+    const fetchTests = useCallback(async (forceRefresh = false, silent = false) => {
+        const params = new URLSearchParams({
+            page: String(currentPage),
+            page_size: String(itemsPerPage),
+            has_reflections: 'true',
+            is_omr: isOMR ? 'true' : 'false',
+        });
+        if (searchTerm.trim()) params.set('search', searchTerm.trim());
+        if (testFilter && testFilter !== 'all') params.set('completion', testFilter);
+        if (selectedSession && selectedSession !== 'all') params.set('sessions', selectedSession);
+        if (forceRefresh) params.set('refresh', 'true');
+
+        const cacheKey = params.toString();
+
+        if (forceRefresh) {
+            pageCacheRef.current = {};
+            setIsSyncing(true);
+        } else if (pageCacheRef.current[cacheKey]) {
+            const cached = pageCacheRef.current[cacheKey];
+            setTests(cached.results);
+            setTotalCount(cached.count);
+            setTotalPages(cached.totalPages);
+            setIsLoading(false);
+            return;
+        } else {
+            setIsLoading(true);
+        }
+
+        if (testsAbortRef.current) {
+            testsAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        testsAbortRef.current = controller;
+
+        try {
+            const apiUrl = getApiUrl();
+            const [res] = await Promise.all([
+                axios.get(`${apiUrl}/api/tests/?${cacheKey}`, {
+                    headers: { Authorization: `Bearer ${token}` },
+                    signal: controller.signal,
+                }),
+                ...(forceRefresh ? [fetchReflectionCounts()] : []),
+            ]);
+
+            const payload = res.data;
+            const list = Array.isArray(payload) ? payload : (payload.results || []);
+            const count = Array.isArray(payload) ? payload.length : (payload.count ?? list.length);
+            const pages = Array.isArray(payload) ? Math.max(1, Math.ceil(list.length / itemsPerPage)) : (payload.total_pages ?? Math.max(1, Math.ceil(count / itemsPerPage)));
+
+            if (!forceRefresh) {
+                pageCacheRef.current[cacheKey] = { results: list, count, totalPages: pages };
+            } else {
+                params.delete('refresh');
+                pageCacheRef.current[params.toString()] = { results: list, count, totalPages: pages };
+            }
+
+            setTests(list);
+            setTotalCount(count);
+            setTotalPages(pages);
+
             if (forceRefresh && !silent) toast.success('ERP Data Synchronized Successfully!');
         } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
             console.error('Error fetching tests:', err);
             if (forceRefresh && !silent) toast.error('Failed to sync with ERP');
         } finally {
             setIsLoading(false);
             setIsSyncing(false);
-            activeFetchKeysRef.current.delete(fetchKey);
         }
-    };
+    }, [currentPage, itemsPerPage, isOMR, searchTerm, testFilter, selectedSession, getApiUrl, token, fetchReflectionCounts]);
+
+    useEffect(() => {
+        fetchReflectionCounts();
+    }, [fetchReflectionCounts]);
 
     useEffect(() => {
         fetchTests();
-    }, []);
-
-    const sessions = useMemo(() => {
-        const unique = Array.from(new Set(tests.map(t => t.session_details?.name).filter(Boolean)));
-        return unique.sort();
-    }, [tests]);
-
-    const filteredTests = useMemo(() => {
-        return tests.filter(test => {
-            const matchesSearch = test.name?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                test.code?.toLowerCase().includes(searchTerm.toLowerCase());
-
-            const matchesStatus = testFilter === 'all' ||
-                (testFilter === 'completed' && test.is_completed) ||
-                (testFilter === 'in_progress' && !test.is_completed);
-
-            const matchesSession = selectedSession === 'all' ||
-                test.session_details?.name === selectedSession;
-
-            const examTypeName = test.exam_type_details?.name?.toLowerCase() || '';
-            const isOMRTest = examTypeName.includes('omr');
-            const matchesOMR = isOMR ? isOMRTest : !isOMRTest;
-            
-            const hasReflections = reflectionCounts[String(test.id)] > 0;
-
-            return matchesSearch && matchesStatus && matchesSession && matchesOMR && hasReflections;
-        });
-    }, [tests, searchTerm, testFilter, selectedSession, isOMR, reflectionCounts]);
+        return () => {
+            testsAbortRef.current?.abort();
+        };
+    }, [fetchTests]);
 
     useEffect(() => {
         setCurrentPage(1);
-    }, [searchTerm, testFilter, selectedSession]);
+    }, [searchTerm, testFilter, selectedSession, itemsPerPage]);
 
-    const pageCount = Math.ceil(filteredTests.length / itemsPerPage);
-    const currentTests = filteredTests.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+    const pageCount = Math.max(1, totalPages);
+    const currentTests = tests;
 
     const handleViewReviews = async (test) => {
         setSelectedTest(test);
@@ -348,7 +381,7 @@ const StudentReviews = ({ isOMR = false }) => {
                             </table>
                         </div>
                         {/* Pagination Footer */}
-                        {filteredTests.length > 0 && (
+                        {totalCount > 0 && (
                             <div className={`px-8 py-5 border-t flex flex-col sm:flex-row justify-between items-center gap-6 ${isDarkMode ? 'bg-white/5 border-white/5' : 'bg-slate-50/50 border-slate-100'}`}>
                                 <div className="flex items-center gap-8">
                                     <div className="flex items-center gap-3">

@@ -500,8 +500,8 @@ const CustomSelect = ({ label, value, onChange, options = [], placeholder, icon:
     );
 };
 
-// Module-level question cache for instant Question Bank render & switching
-let globalQuestionsCache = null;
+// Module-level paginated cache for instant Question Bank switching (keyed by serialized query params)
+const globalQuestionPagesCache = new Map();
 
 const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, alreadySelectedIds = [], totalAllowed = 0, currentCount = 0 }) => {
     const { isDarkMode } = useTheme();
@@ -540,10 +540,15 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
     const [examDetails, setExamDetails] = useState([]);
     const [isLoadingMaster, setIsLoadingMaster] = useState(false);
 
-    // Repository State
-    const [questions, setQuestions] = useState(() => globalQuestionsCache || []);
-    const [isLoadingQuestions, setIsLoadingQuestions] = useState(() => !globalQuestionsCache);
+    // Repository State (server-side paginated)
+    const [questions, setQuestions] = useState([]);
+    const [totalQuestionsCount, setTotalQuestionsCount] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
+    const [isLoadingQuestions, setIsLoadingQuestions] = useState(true);
+    const [isSelectingAllMatching, setIsSelectingAllMatching] = useState(false);
     const [selectedIds, setSelectedIds] = useState([]);
+    const latestQuestionsRequestIdRef = useRef(0);
+    const questionsAbortControllerRef = useRef(null);
 
     // Repository Filter State
     // Repository Filter State
@@ -606,6 +611,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
 
     // Handle debounced search
     useEffect(() => {
+        if (filters.search === debouncedSearch) return;
         if (debouncedSearchRef.current) {
             clearTimeout(debouncedSearchRef.current);
         }
@@ -620,7 +626,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                 clearTimeout(debouncedSearchRef.current);
             }
         };
-    }, [filters.search]);
+    }, [filters.search, debouncedSearch]);
 
     // Auto-clear update badge after 5 seconds
     useEffect(() => {
@@ -631,133 +637,53 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
         return () => clearTimeout(timer);
     }, [justUpdatedId]);
 
-    // Filtered Questions Logic
-    const filteredQuestions = useMemo(() => {
-        const toArray = (val) => Array.isArray(val) ? val : (val !== undefined && val !== null && val !== '' ? [val] : []);
-        const getFieldValues = (q, singleField, multiField) => {
-            const multi = Array.isArray(q[multiField]) ? q[multiField] : [];
-            const single = q[singleField]?.id || q[singleField]?._id || q[singleField];
-            const allVals = new Set();
-            multi.forEach(m => {
-                const id = typeof m === 'object' && m !== null ? (m.id || m._id || m) : m;
-                if (id !== undefined && id !== null && id !== '') allVals.add(String(id));
-            });
-            if (single !== undefined && single !== null && single !== '') allVals.add(String(single));
-            return Array.from(allVals);
+    const updateFilter = useCallback((key, value) => {
+        setFilters(prev => ({ ...prev, [key]: value }));
+        setCurrentPage(1);
+    }, []);
+
+    const buildQuestionQueryParams = useCallback((pageNum, pageSize, { idsOnly = false } = {}) => {
+        const params = new URLSearchParams();
+        const appendMulti = (paramName, val) => {
+            if (Array.isArray(val)) {
+                const cleaned = val.map(v => String(v).trim()).filter(Boolean);
+                if (cleaned.length > 0) params.set(paramName, cleaned.join(','));
+            } else if (val !== undefined && val !== null && String(val).trim() !== '') {
+                params.set(paramName, String(val).trim());
+            }
         };
 
-        const checkMatch = (filterVal, itemValues) => {
-            const selected = toArray(filterVal);
-            if (selected.length === 0) return true;
-            if (selected.includes('__NULL__') && itemValues.length === 0) return true;
-            const validSelected = selected.filter(s => s !== '__NULL__').map(String);
-            if (validSelected.length === 0) return selected.includes('__NULL__') ? itemValues.length === 0 : true;
-            return validSelected.some(s => itemValues.map(String).includes(s));
-        };
+        appendMulti('class_level', filters.classId);
+        appendMulti('subject', filters.subjectId);
+        appendMulti('chapter', filters.chapterId);
+        appendMulti('topic', filters.topicId);
+        appendMulti('exam_type', filters.examTypeId);
+        appendMulti('target_exam', filters.targetExamId);
+        appendMulti('test_name', filters.testNameId);
+        appendMulti('difficulty_level', filters.level);
 
-        const result = questions.filter(q => {
-            const qClasses = getFieldValues(q, 'class_level', 'class_levels');
-            if (!checkMatch(filters.classId, qClasses)) return false;
+        if (filters.question_type) params.set('question_type', filters.question_type);
+        if (filters.is_wrong !== '') params.set('is_wrong', filters.is_wrong);
+        if (filters.filterDate) params.set('filter_date', filters.filterDate);
+        if (filters.sortBy) params.set('sort_by', filters.sortBy);
+        if (debouncedSearch && debouncedSearch.trim()) params.set('search', debouncedSearch.trim());
 
-            const qSubjects = getFieldValues(q, 'subject', 'subjects');
-            if (!checkMatch(filters.subjectId, qSubjects)) return false;
-
-            const qChapters = getFieldValues(q, 'chapter', 'chapters');
-            if (!checkMatch(filters.chapterId, qChapters)) return false;
-
-            const qTopics = getFieldValues(q, 'topic', 'topics');
-            if (!checkMatch(filters.topicId, qTopics)) return false;
-
-            const qExamTypes = getFieldValues(q, 'exam_type', 'exam_types');
-            if (!checkMatch(filters.examTypeId, qExamTypes)) return false;
-
-            const qTargetExams = getFieldValues(q, 'target_exam', 'target_exams');
-            if (!checkMatch(filters.targetExamId, qTargetExams)) return false;
-
-            const qTestNames = getFieldValues(q, 'test_name', 'test_names');
-            if (!checkMatch(filters.testNameId, qTestNames)) return false;
-
-            const qLevels = getFieldValues(q, 'difficulty_level', 'difficulty_levels');
-            if (q.level) qLevels.push(String(q.level));
-            const normalizedQLevels = new Set();
-            qLevels.forEach(lvl => {
-                const s = String(lvl).toLowerCase();
-                normalizedQLevels.add(s);
-                if (LEVEL_NUM_TO_KEY[s]) normalizedQLevels.add(LEVEL_NUM_TO_KEY[s]);
-            });
-            if (!checkMatch(filters.level, Array.from(normalizedQLevels))) return false;
-
-            if (filters.question_type && q.question_type !== filters.question_type) return false;
-
-            if (filters.is_wrong !== '') {
-                const filterVal = filters.is_wrong === 'true';
-                if (q.is_wrong !== filterVal) return false;
-            }
-
-            if (filters.filterDate) {
-                const qDate = new Date(q.created_at).toISOString().split('T')[0];
-                if (qDate !== filters.filterDate) return false;
-            }
-
-            // Use debounced search instead of immediate filter search
-            if (debouncedSearch) {
-                const searchTerm = debouncedSearch.trim().toLowerCase();
-                const normSearchTerm = normalizeForSearch(debouncedSearch);
-                if (searchTerm) {
-                    const qText = (q.question || q.content || '').toLowerCase();
-                    const qId = String(q.id || q._id || '').toLowerCase();
-
-                    const matchText = (text) => {
-                        if (!text) return false;
-                        const lower = String(text).toLowerCase();
-                        return lower.includes(searchTerm) || (normSearchTerm && normalizeForSearch(lower).includes(normSearchTerm));
-                    };
-
-                    // Resolve names from master data for searching if needed
-                    const matchesSubjectName = qSubjects.some(sid => {
-                        const sObj = subjects.find(s => String(s.id) === String(sid));
-                        return matchText(sObj?.name);
-                    });
-
-                    const matchesTopicName = qTopics.some(tid => {
-                        const tObj = topics.find(t => String(t.id) === String(tid));
-                        return matchText(tObj?.name);
-                    });
-
-                    const matchesChapterName = qChapters.some(cid => {
-                        const cObj = chapters.find(c => String(c.id) === String(cid));
-                        return matchText(cObj?.name);
-                    });
-
-                    if (!matchText(qText) &&
-                        !matchText(qId) &&
-                        !matchesSubjectName &&
-                        !matchesTopicName &&
-                        !matchesChapterName) {
-                        return false;
-                    }
-                }
-            }
-
-            return true;
-        });
-
-        // Sorting Logic
-        if (filters.sortBy === 'newest') {
-            result.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
-        } else if (filters.sortBy === 'oldest') {
-            result.sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0));
+        if (idsOnly) {
+            params.set('ids_only', 'true');
+        } else {
+            params.set('page', String(pageNum));
+            params.set('page_size', String(pageSize));
         }
+        return params;
+    }, [
+        filters.classId, filters.subjectId, filters.chapterId, filters.topicId,
+        filters.examTypeId, filters.targetExamId, filters.testNameId, filters.level,
+        filters.question_type, filters.is_wrong, filters.filterDate, filters.sortBy,
+        debouncedSearch
+    ]);
 
-        return result;
-    }, [questions, filters, debouncedSearch, subjects, topics]);
-
-    // Pagination Logic
-    const totalPages = Math.ceil(filteredQuestions.length / itemsPerPage);
-    const paginatedQuestions = useMemo(() => {
-        const start = (currentPage - 1) * itemsPerPage;
-        return filteredQuestions.slice(start, start + itemsPerPage);
-    }, [filteredQuestions, currentPage, itemsPerPage]);
+    // Server-side paginated list — `questions` already holds the current page's items
+    const paginatedQuestions = questions;
 
     const handleJumpToPage = () => {
         const pageNum = parseInt(jumpToPage);
@@ -771,17 +697,11 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
 
     // Keep user on edited/focused question after returning to repository
     useEffect(() => {
-        if (view === 'repository' && targetQuestionId) {
-            const targetIdx = filteredQuestions.findIndex(
+        if (view === 'repository' && targetQuestionId && !isLoadingQuestions) {
+            const existsInPage = questions.some(
                 q => String(q.id || q._id) === String(targetQuestionId)
             );
-            if (targetIdx !== -1) {
-                const targetPage = Math.floor(targetIdx / itemsPerPage) + 1;
-                if (targetPage !== currentPage) {
-                    setCurrentPage(targetPage);
-                    return;
-                }
-            }
+            if (!existsInPage) return;
 
             const scrollTimer = setTimeout(() => {
                 const el = document.getElementById(`question-${targetQuestionId}`);
@@ -800,7 +720,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                 clearTimeout(fallbackTimer);
             };
         }
-    }, [view, targetQuestionId, filteredQuestions, itemsPerPage, currentPage]);
+    }, [view, targetQuestionId, questions, isLoadingQuestions]);
 
     const createNewQuestion = useCallback(() => ({
         tempId: Date.now() + Math.random(),
@@ -1085,32 +1005,70 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
         }
     }, [getApiUrl, getAuthConfig]);
 
-    // Fetch Questions
+    // Fetch Questions (server-side paginated + lazy loaded per page & filter set)
     const fetchQuestions = useCallback(async (force = false) => {
-        const fetchKey = 'questions';
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
-
         const config = getAuthConfig();
         if (!config) return;
 
-        if (!globalQuestionsCache || force) {
-            setIsLoadingQuestions(true);
+        if (force) {
+            globalQuestionPagesCache.clear();
         }
-        activeFetchKeysRef.current.add(fetchKey);
+
+        const params = buildQuestionQueryParams(currentPage, itemsPerPage);
+        const cacheKey = params.toString();
+
+        if (!force && globalQuestionPagesCache.has(cacheKey)) {
+            const cached = globalQuestionPagesCache.get(cacheKey);
+            setQuestions(cached.results);
+            setTotalQuestionsCount(cached.count);
+            setTotalPages(cached.totalPages);
+            setIsLoadingQuestions(false);
+            return;
+        }
+
+        if (questionsAbortControllerRef.current) {
+            questionsAbortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        questionsAbortControllerRef.current = controller;
+        const requestId = ++latestQuestionsRequestIdRef.current;
+
+        setIsLoadingQuestions(true);
         try {
             const apiUrl = getApiUrl();
-            const response = await axios.get(`${apiUrl}/api/questions/`, config);
+            const response = await axios.get(`${apiUrl}/api/questions/?${cacheKey}`, {
+                ...config,
+                signal: controller.signal
+            });
+            if (requestId !== latestQuestionsRequestIdRef.current) return;
+
             const data = response.data;
             const questionList = Array.isArray(data) ? data : (data.results || data.questions || []);
-            globalQuestionsCache = questionList;
+            const count = typeof data?.count === 'number' ? data.count : questionList.length;
+            const pages = typeof data?.total_pages === 'number'
+                ? Math.max(1, data.total_pages)
+                : Math.max(1, Math.ceil(count / itemsPerPage));
+
+            globalQuestionPagesCache.set(cacheKey, {
+                results: questionList,
+                count,
+                totalPages: pages
+            });
+
             setQuestions(questionList);
+            setTotalQuestionsCount(count);
+            setTotalPages(pages);
         } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
+                return;
+            }
             console.error("Failed to fetch questions", err);
         } finally {
-            setIsLoadingQuestions(false);
-            activeFetchKeysRef.current.delete(fetchKey);
+            if (requestId === latestQuestionsRequestIdRef.current) {
+                setIsLoadingQuestions(false);
+            }
         }
-    }, [getApiUrl, getAuthConfig]);
+    }, [getApiUrl, getAuthConfig, buildQuestionQueryParams, currentPage, itemsPerPage]);
 
     // Fetch Images
     const fetchImages = useCallback(async (force = false) => {
@@ -1222,8 +1180,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
     // Initialize master data and stats on mount, and listen for live updates
     useEffect(() => {
         const initializeData = async () => {
-            await fetchMasterData();
-            await fetchStats();
+            await Promise.all([fetchMasterData(), fetchStats()]);
         };
         initializeData();
 
@@ -1242,10 +1199,10 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
         if (view === 'media') {
             fetchImages();
         }
-        if (view === 'repository' && questions.length === 0) {
+        if (view === 'repository') {
             fetchQuestions();
         }
-    }, [view, questions.length]);
+    }, [view, fetchQuestions]);
 
     // Media Cascading Filters (Active only)
     const filteredSubjectsForMedia = useMemo(() => {
@@ -1426,13 +1383,19 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                     // Convert Base64 to Blob
                     const res = await fetch(src);
                     const blob = await res.blob();
-                    const file = new File([blob], "pasted_image.png", { type: blob.type });
+                    const ext = ((blob.type || 'image/png').split('/')[1] || 'png').split(';')[0].replace('jpeg', 'jpg');
+                    const file = new File([blob], `pasted_image.${ext}`, { type: blob.type || 'image/png' });
+
+                    const firstId = (val) => Array.isArray(val) ? (val[0] || '') : (val || '');
+                    const clsId = firstId(form.classId);
+                    const subId = firstId(form.subjectId);
+                    const topId = firstId(form.topicId);
 
                     const formData = new FormData();
                     formData.append('image', file);
-                    if (form.classId) formData.append('class_level', form.classId);
-                    if (form.subjectId) formData.append('subject', form.subjectId);
-                    if (form.topicId) formData.append('topic', form.topicId);
+                    if (clsId && clsId !== '__NULL__') formData.append('class_level', clsId);
+                    if (subId && subId !== '__NULL__') formData.append('subject', subId);
+                    if (topId && topId !== '__NULL__') formData.append('topic', topId);
 
                     const uploadRes = await axios.post(`${apiUrl}/api/questions/images/`, formData, {
                         headers: { ...config.headers, 'Content-Type': 'multipart/form-data' }
@@ -1814,13 +1777,11 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                     alert(message || "Bulk Question Import Successful!");
                 }
 
-                // Optimistic update: add new questions to state without full refetch
-                if (data && Array.isArray(data)) {
-                    setQuestions(prev => [...data, ...prev]);
-                } else {
-                    fetchQuestions(); // Fallback if no data returned
-                }
+                // Invalidate cached pages and navigate to repository page 1
+                globalQuestionPagesCache.clear();
+                setCurrentPage(1);
                 setView('repository'); // Take user to repository to see results
+                fetchQuestions(true);
             }, 800);
 
         } catch (err) {
@@ -1992,7 +1953,6 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                     </div>
                     <div
                         onClick={() => {
-                            fetchQuestions();
                             setView('repository');
                         }}
                         className={`p-8 rounded-[5px] border shadow-xl relative group cursor-pointer transition-all hover:scale-[1.02] active:scale-[0.98] ${isDarkMode ? 'bg-[#10141D] border-white/5' : 'bg-white border-slate-200'}`}
@@ -2051,81 +2011,120 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
             const config = getAuthConfig();
             const apiUrl = getApiUrl();
 
-            let successCount = 0;
+            const toArray = (val) => Array.isArray(val) ? val : (val ? [val] : []);
+            const firstOrNull = (val) => {
+                if (Array.isArray(val)) return val.length > 0 ? val[0] : null;
+                return val || null;
+            };
 
-            // Loop through all questions in the batch
-            for (const q of form.questions) {
-                // Sync all Base64 images to cloud before generating the payload
-                const cleanContent = await processEditorImages(q.question);
-                const cleanSolution = await processEditorImages(q.solution);
+            const classList = toArray(form.classId);
+            const subjectList = toArray(form.subjectId);
+            const chapterList = toArray(form.chapterId);
+            const topicList = toArray(form.topicId);
+            const examTypeList = toArray(form.examTypeId);
+            const targetExamList = toArray(form.targetExamId);
+            const testNameList = toArray(form.testNameId);
+            const levelList = toArray(form.level);
 
-                // Process option contents as well
-                const cleanOptions = await Promise.all(q.options.map(async opt => ({
+            const sharedMeta = {
+                difficulty_level: levelList.length > 0 ? String(levelList[0]) : 'easy',
+                difficulty_levels: levelList.map(String),
+                class_level: firstOrNull(classList),
+                class_levels: classList,
+                subject: firstOrNull(subjectList),
+                subjects: subjectList,
+                chapter: firstOrNull(chapterList),
+                chapters: chapterList,
+                topic: firstOrNull(topicList),
+                topics: topicList,
+                exam_type: firstOrNull(examTypeList),
+                exam_types: examTypeList,
+                target_exam: firstOrNull(targetExamList),
+                target_exams: targetExamList,
+                test_name: firstOrNull(testNameList),
+                test_names: testNameList,
+                has_calculator: form.hasCalculator,
+                use_numeric_options: form.useNumericOptions,
+            };
+
+            const buildPayload = async (q) => {
+                const [cleanContent, cleanSolution, ...cleanOptContents] = await Promise.all([
+                    processEditorImages(q.question),
+                    processEditorImages(q.solution),
+                    ...q.options.map(opt => processEditorImages(opt.content))
+                ]);
+                const cleanOptions = q.options.map((opt, idx) => ({
                     ...opt,
-                    content: await processEditorImages(opt.content)
-                })));
+                    content: cleanOptContents[idx]
+                }));
 
-                const toArray = (val) => Array.isArray(val) ? val : (val ? [val] : []);
-                const firstOrNull = (val) => {
-                    if (Array.isArray(val)) return val.length > 0 ? val[0] : null;
-                    return val || null;
-                };
-
-                const classList = toArray(form.classId);
-                const subjectList = toArray(form.subjectId);
-                const chapterList = toArray(form.chapterId);
-                const topicList = toArray(form.topicId);
-                const examTypeList = toArray(form.examTypeId);
-                const targetExamList = toArray(form.targetExamId);
-                const testNameList = toArray(form.testNameId);
-                const levelList = toArray(form.level);
-
-                const payload = {
+                return {
+                    ...sharedMeta,
                     content: cleanContent,
                     question_options: cleanOptions,
                     solution: cleanSolution,
                     question_type: q.question_type,
-                    difficulty_level: levelList.length > 0 ? String(levelList[0]) : 'easy',
-                    difficulty_levels: levelList.map(String),
-                    class_level: firstOrNull(classList),
-                    class_levels: classList,
-                    subject: firstOrNull(subjectList),
-                    subjects: subjectList,
-                    chapter: firstOrNull(chapterList),
-                    chapters: chapterList,
-                    topic: firstOrNull(topicList),
-                    topics: topicList,
-                    exam_type: firstOrNull(examTypeList),
-                    exam_types: examTypeList,
-                    target_exam: firstOrNull(targetExamList),
-                    target_exams: targetExamList,
-                    test_name: firstOrNull(testNameList),
-                    test_names: testNameList,
-                    has_calculator: form.hasCalculator,
-                    use_numeric_options: form.useNumericOptions,
                     solve_time: q.solve_time || 30,
                     answer_from: q.answerFrom || null,
                     answer_to: q.answerTo || null,
                     image_1: q.image_1,
                     image_2: q.image_2,
                 };
+            };
 
-                let result;
-                if (isEditing && q.tempId === editedQuestionId) {
-                    result = await axios.patch(`${apiUrl}/api/questions/${editedQuestionId}/`, payload, config);
-                    updatedQuestionData = result.data;
-                    setQuestions(prev => prev.map(qu => (qu.id === editedQuestionId || qu._id === editedQuestionId) ? result.data : qu));
-                    if (globalQuestionsCache) {
-                        globalQuestionsCache = globalQuestionsCache.map(qu => (qu.id === editedQuestionId || qu._id === editedQuestionId) ? result.data : qu);
+            let successCount = 0;
+
+            if (isEditing) {
+                const editIdx = form.questions.findIndex(q => q.tempId === editedQuestionId);
+                const editQ = editIdx >= 0 ? form.questions[editIdx] : form.questions[0];
+                const newQs = editIdx >= 0 ? form.questions.filter((_, idx) => idx !== editIdx) : [];
+
+                const [editPayload, ...newPayloads] = await Promise.all([
+                    buildPayload(editQ),
+                    ...newQs.map(buildPayload)
+                ]);
+
+                const patchPromise = axios.patch(`${apiUrl}/api/questions/${editedQuestionId}/`, editPayload, config);
+                const createPromise = newPayloads.length > 0
+                    ? axios.post(`${apiUrl}/api/questions/`, newPayloads.length === 1 ? newPayloads[0] : newPayloads, config)
+                    : Promise.resolve(null);
+
+                const [patchRes, createRes] = await Promise.all([patchPromise, createPromise]);
+                updatedQuestionData = patchRes.data;
+                successCount = 1 + newPayloads.length;
+
+                // Update edited question in-place across cached pages (avoids re-fetching 1+ MB on return)
+                globalQuestionPagesCache.forEach((entry, key) => {
+                    if (entry?.results?.some(qu => qu.id === editedQuestionId || qu._id === editedQuestionId)) {
+                        globalQuestionPagesCache.set(key, {
+                            ...entry,
+                            results: entry.results.map(qu =>
+                                (qu.id === editedQuestionId || qu._id === editedQuestionId) ? updatedQuestionData : qu
+                            )
+                        });
                     }
+                });
+
+                if (createRes) {
+                    const createdList = Array.isArray(createRes.data) ? createRes.data : [createRes.data];
+                    globalQuestionPagesCache.clear();
+                    setQuestions(prev => [
+                        ...createdList.slice().reverse(),
+                        ...prev.map(qu => (qu.id === editedQuestionId || qu._id === editedQuestionId) ? updatedQuestionData : qu)
+                    ]);
                 } else {
-                    result = await axios.post(`${apiUrl}/api/questions/`, payload, config);
-                    setQuestions(prev => [result.data, ...prev]);
-                    if (globalQuestionsCache) {
-                        globalQuestionsCache = [result.data, ...globalQuestionsCache];
-                    }
+                    setQuestions(prev => prev.map(qu => (qu.id === editedQuestionId || qu._id === editedQuestionId) ? updatedQuestionData : qu));
                 }
-                successCount++;
+            } else {
+                const payloads = await Promise.all(form.questions.map(buildPayload));
+                const postBody = payloads.length === 1 ? payloads[0] : payloads;
+                const result = await axios.post(`${apiUrl}/api/questions/`, postBody, config);
+                const createdList = Array.isArray(result.data) ? result.data : [result.data];
+                successCount = createdList.length;
+
+                globalQuestionPagesCache.clear();
+                setQuestions(prev => [...createdList.slice().reverse(), ...prev]);
+                setStats(prev => ({ ...prev, total: (prev.total || 0) + createdList.length }));
             }
 
             alert(`${successCount} Question(s) ${isEditing ? 'updated' : 'added'} successfully!`);
@@ -2267,7 +2266,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                     </select>
                 </div>
                 <div className="text-[10px] font-black uppercase tracking-widest opacity-50">
-                    {(currentPage - 1) * itemsPerPage + 1}-{Math.min(currentPage * itemsPerPage, filteredQuestions.length)} of {filteredQuestions.length}
+                    {totalQuestionsCount === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}-{Math.min(currentPage * itemsPerPage, totalQuestionsCount)} of {totalQuestionsCount}
                 </div>
             </div>
 
@@ -2319,10 +2318,11 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                 (q.id === questionId || q._id === questionId) ? { ...q, is_wrong: !q.is_wrong } : q
             ));
             await axios.post(`${apiUrl}/api/questions/${questionId}/mark_wrong/`, {}, config);
+            globalQuestionPagesCache.clear();
         } catch (error) {
             console.error("Failed to update status", error);
             alert("Failed to update status");
-            fetchQuestions();
+            fetchQuestions(true);
         }
     };
 
@@ -2332,14 +2332,16 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
             const config = getAuthConfig();
             const apiUrl = getApiUrl();
             setQuestions(prev => prev.filter(q => q.id !== questionId && q._id !== questionId));
+            setTotalQuestionsCount(prev => Math.max(0, prev - 1));
             if (selectedQuestion && (selectedQuestion.id === questionId || selectedQuestion._id === questionId)) {
                 setSelectedQuestion(null);
             }
             await axios.delete(`${apiUrl}/api/questions/${questionId}/`, config);
+            fetchQuestions(true);
         } catch (error) {
             console.error("Failed to delete", error);
             alert("Failed to delete question");
-            fetchQuestions();
+            fetchQuestions(true);
         }
     };
 
@@ -2354,10 +2356,11 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
             setIsInternalSelectionMode(false);
             await axios.post(`${apiUrl}/api/questions/bulk-delete/`, { ids: selectedInternalIds }, config);
             alert(`Successfully deleted ${selectedInternalIds.length} questions`);
+            fetchQuestions(true);
         } catch (error) {
             console.error("Bulk delete error", error);
             alert("Failed to perform bulk deletion");
-            fetchQuestions();
+            fetchQuestions(true);
         }
     };
 
@@ -2415,11 +2418,11 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                 is_wrong: '',
                 solve_time: ''
             });
-            fetchQuestions();
+            fetchQuestions(true);
         } catch (error) {
             console.error("Bulk update error", error);
             alert("Failed to perform bulk update");
-            fetchQuestions();
+            fetchQuestions(true);
         } finally {
             setIsBulkUpdateLoading(false);
         }
@@ -2520,7 +2523,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.classId}
                             options={[{ id: '__NULL__', name: 'None / Not Assigned' }, ...activeClasses]}
                             placeholder="All Classes"
-                            onChange={(val) => setFilters({ ...filters, classId: val })}
+                            onChange={(val) => updateFilter('classId', val)}
                         />
                         <CustomSelect
                             isMulti={true}
@@ -2528,7 +2531,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.subjectId}
                             options={[{ id: '__NULL__', name: 'None / Not Assigned' }, ...repositoryFilteredSubjects]}
                             placeholder="All Subjects"
-                            onChange={(val) => setFilters({ ...filters, subjectId: val })}
+                            onChange={(val) => updateFilter('subjectId', val)}
                         />
                         <CustomSelect
                             isMulti={true}
@@ -2536,7 +2539,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.chapterId}
                             options={[{ id: '__NULL__', name: 'None / Not Assigned' }, ...repositoryFilteredChapters]}
                             placeholder="All Chapters"
-                            onChange={(val) => setFilters({ ...filters, chapterId: val })}
+                            onChange={(val) => updateFilter('chapterId', val)}
                         />
                         <CustomSelect
                             isMulti={true}
@@ -2544,7 +2547,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.topicId}
                             options={[{ id: '__NULL__', name: 'None / Not Assigned' }, ...repositoryFilteredTopics]}
                             placeholder="All Topics"
-                            onChange={(val) => setFilters({ ...filters, topicId: val })}
+                            onChange={(val) => updateFilter('topicId', val)}
                         />
                         <CustomSelect
                             isMulti={true}
@@ -2552,7 +2555,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.examTypeId}
                             options={[{ id: '__NULL__', name: 'None / Not Assigned' }, ...activeExamTypes]}
                             placeholder="All Exams"
-                            onChange={(val) => setFilters({ ...filters, examTypeId: val })}
+                            onChange={(val) => updateFilter('examTypeId', val)}
                         />
                         <CustomSelect
                             isMulti={true}
@@ -2560,7 +2563,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.targetExamId}
                             options={[{ id: '__NULL__', name: 'None / Not Assigned' }, ...activeTargetExams]}
                             placeholder="All Targets"
-                            onChange={(val) => setFilters({ ...filters, targetExamId: val })}
+                            onChange={(val) => updateFilter('targetExamId', val)}
                         />
                     </div>
 
@@ -2572,7 +2575,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.testNameId}
                             options={[{ id: '__NULL__', name: 'None / Not Assigned' }, ...activeExamDetails]}
                             placeholder="All Tests"
-                            onChange={(val) => setFilters({ ...filters, testNameId: val })}
+                            onChange={(val) => updateFilter('testNameId', val)}
                         />
                         <CustomSelect
                             label="Q. Type"
@@ -2584,7 +2587,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                                 { value: 'INTEGER_TYPE', label: 'Integer' }
                             ]}
                             placeholder="All Types"
-                            onChange={(val) => setFilters({ ...filters, question_type: val })}
+                            onChange={(val) => updateFilter('question_type', val)}
                         />
                         <CustomSelect
                             isMulti={true}
@@ -2592,7 +2595,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             value={filters.level}
                             options={DIFFICULTY_OPTIONS}
                             placeholder="All Levels"
-                            onChange={(val) => setFilters({ ...filters, level: val })}
+                            onChange={(val) => updateFilter('level', val)}
                         />
                         <CustomSelect
                             label="Status"
@@ -2603,7 +2606,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                                 { value: 'false', label: 'Correct Only' }
                             ]}
                             placeholder="All Status"
-                            onChange={(val) => setFilters({ ...filters, is_wrong: val })}
+                            onChange={(val) => updateFilter('is_wrong', val)}
                         />
                         <CustomSelect
                             label="Sort By"
@@ -2613,7 +2616,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                                 { value: 'oldest', label: 'Oldest First' }
                             ]}
                             placeholder="Sort By"
-                            onChange={(val) => setFilters({ ...filters, sortBy: val })}
+                            onChange={(val) => updateFilter('sortBy', val)}
                         />
 
                         {/* Date Filter */}
@@ -2625,7 +2628,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                             <input
                                 type="date"
                                 value={filters.filterDate}
-                                onChange={(e) => setFilters({ ...filters, filterDate: e.target.value })}
+                                onChange={(e) => updateFilter('filterDate', e.target.value)}
                                 className={`w-full px-4 py-[11px] rounded-[5px] border-2 text-[13px] font-bold outline-none transition-all
                                     ${isDarkMode
                                         ? 'bg-white/5 border-white/10 text-white focus:border-blue-500'
@@ -2637,21 +2640,24 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                     {/* Actions Row */}
                     <div className="flex justify-end mt-6">
                         <button
-                            onClick={() => setFilters({
-                                classId: '',
-                                subjectId: '',
-                                topicId: '',
-                                chapterId: '',
-                                examTypeId: '',
-                                targetExamId: '',
-                                question_type: '',
-                                level: [],
-                                is_wrong: '',
-                                sortBy: 'newest',
-                                filterDate: '',
-                                testNameId: '',
-                                search: ''
-                            })}
+                            onClick={() => {
+                                setFilters({
+                                    classId: [],
+                                    subjectId: [],
+                                    topicId: [],
+                                    chapterId: [],
+                                    examTypeId: [],
+                                    targetExamId: [],
+                                    question_type: '',
+                                    level: [],
+                                    is_wrong: '',
+                                    sortBy: 'newest',
+                                    filterDate: '',
+                                    testNameId: [],
+                                    search: ''
+                                });
+                                setCurrentPage(1);
+                            }}
                             className={`h-[42px] px-8 rounded-[5px] font-black uppercase text-[10px] tracking-widest flex items-center gap-2 transition-all active:scale-95 shadow-lg
                                 ${isDarkMode
                                     ? 'bg-red-500/10 text-red-400 border border-red-500/20 hover:bg-red-500/20'
@@ -2691,7 +2697,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                     </div>
                 ) : (
                     <div>
-                        {filteredQuestions.length === 0 ? (
+                        {questions.length === 0 ? (
                             <div className="flex flex-col items-center justify-center py-20 opacity-30">
                                 <Database size={48} className="mb-4" />
                                 <span className="text-xs font-black uppercase tracking-widest">No Questions Found</span>
@@ -2708,7 +2714,7 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                                             <div>
                                                 <h4 className="text-[11px] font-black uppercase tracking-widest leading-none mb-1">Bulk Operations</h4>
                                                 <p className="text-[10px] font-bold opacity-50 uppercase tracking-[0.2em]">
-                                                    {(isSelectionMode ? selectedIds.length : selectedInternalIds.length)} questions selected out of {filteredQuestions.length} matching
+                                                    {(isSelectionMode ? selectedIds.length : selectedInternalIds.length)} questions selected out of {totalQuestionsCount} matching
                                                 </p>
                                             </div>
                                         </div>
@@ -2746,34 +2752,50 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                                                 </>
                                             )}
                                             <button
-                                                onClick={() => {
-                                                    const availableSlots = totalAllowed > 0
-                                                        ? Math.max(0, totalAllowed - currentCount - selectedIds.length)
-                                                        : Infinity;
+                                                disabled={isSelectingAllMatching}
+                                                onClick={async () => {
+                                                    const config = getAuthConfig();
+                                                    if (!config) return;
+                                                    setIsSelectingAllMatching(true);
+                                                    try {
+                                                        const apiUrl = getApiUrl();
+                                                        const params = buildQuestionQueryParams(1, itemsPerPage, { idsOnly: true });
+                                                        const res = await axios.get(`${apiUrl}/api/questions/?${params.toString()}`, config);
+                                                        const matchingIds = Array.isArray(res.data?.ids)
+                                                            ? res.data.ids
+                                                            : questions.map(q => q.id || q._id);
 
-                                                    const allIdsToSelect = filteredQuestions
-                                                        .filter(q => !alreadySelectedIds.includes(q.id || q._id))
-                                                        .map(q => q.id || q._id);
+                                                        const availableSlots = totalAllowed > 0
+                                                            ? Math.max(0, totalAllowed - currentCount - selectedIds.length)
+                                                            : Infinity;
 
-                                                    if (isSelectionMode) {
-                                                        const targetIds = allIdsToSelect.filter(id => !selectedIds.includes(id));
-                                                        if (totalAllowed > 0 && targetIds.length > availableSlots) {
-                                                            if (availableSlots === 0) {
-                                                                alert(`Maximum limit of ${totalAllowed} reached.`); return;
+                                                        const allIdsToSelect = matchingIds.filter(id => !alreadySelectedIds.includes(id));
+
+                                                        if (isSelectionMode) {
+                                                            const targetIds = allIdsToSelect.filter(id => !selectedIds.includes(id));
+                                                            if (totalAllowed > 0 && targetIds.length > availableSlots) {
+                                                                if (availableSlots === 0) {
+                                                                    alert(`Maximum limit of ${totalAllowed} reached.`); return;
+                                                                }
+                                                                setSelectedIds([...selectedIds, ...targetIds.slice(0, availableSlots)]);
+                                                            } else {
+                                                                setSelectedIds([...selectedIds, ...targetIds]);
                                                             }
-                                                            setSelectedIds([...selectedIds, ...targetIds.slice(0, availableSlots)]);
                                                         } else {
-                                                            setSelectedIds([...selectedIds, ...targetIds]);
+                                                            const targetIds = allIdsToSelect.filter(id => !selectedInternalIds.includes(id));
+                                                            setSelectedInternalIds([...selectedInternalIds, ...targetIds]);
                                                         }
-                                                    } else {
-                                                        const targetIds = allIdsToSelect.filter(id => !selectedInternalIds.includes(id));
-                                                        setSelectedInternalIds([...selectedInternalIds, ...targetIds]);
+                                                    } catch (err) {
+                                                        console.error('Failed to select all matching questions', err);
+                                                        alert('Failed to fetch matching question IDs.');
+                                                    } finally {
+                                                        setIsSelectingAllMatching(false);
                                                     }
                                                 }}
-                                                className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-[5px] text-[10px] font-black uppercase tracking-widest shadow-xl shadow-emerald-500/20 active:scale-95 transition-all flex items-center gap-2"
+                                                className="px-5 py-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-60 text-white rounded-[5px] text-[10px] font-black uppercase tracking-widest shadow-xl shadow-emerald-500/20 active:scale-95 transition-all flex items-center gap-2"
                                             >
-                                                <Plus size={14} strokeWidth={3} />
-                                                Select All Matching
+                                                {isSelectingAllMatching ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} strokeWidth={3} />}
+                                                {isSelectingAllMatching ? 'Selecting...' : 'Select All Matching'}
                                             </button>
                                             <button
                                                 onClick={() => isSelectionMode ? setSelectedIds([]) : setSelectedInternalIds([])}
@@ -2945,12 +2967,12 @@ const QuestionBank = ({ onNavigate, isSelectionMode = false, onAssignQuestions, 
                                                         <div className="flex items-center gap-3 shrink-0">
                                                             {q.image_1 && (
                                                                 <div className="w-20 h-20 rounded-[5px] overflow-hidden border border-slate-200 bg-white p-2 shadow-inner">
-                                                                    <img src={q.image_1} alt="Q-Img-1" className="w-full h-full object-contain" />
+                                                                    <img src={q.image_1} alt="Q-Img-1" loading="lazy" decoding="async" className="w-full h-full object-contain" />
                                                                 </div>
                                                             )}
                                                             {q.image_2 && (
                                                                 <div className="w-20 h-20 rounded-[5px] overflow-hidden border border-slate-200 bg-white p-2 shadow-inner">
-                                                                    <img src={q.image_2} alt="Q-Img-2" className="w-full h-full object-contain" />
+                                                                    <img src={q.image_2} alt="Q-Img-2" loading="lazy" decoding="async" className="w-full h-full object-contain" />
                                                                 </div>
                                                             )}
                                                         </div>

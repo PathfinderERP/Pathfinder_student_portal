@@ -513,7 +513,20 @@ class CachedListViewSetMixin(object):
             
         return base_key
 
+    def _build_list_data(self, request, *args, **kwargs):
+        if hasattr(self, '_get_fast_list_data'):
+            fast_data = self._get_fast_list_data(request)
+            if fast_data is not None:
+                return fast_data
+        res = super(CachedListViewSetMixin, self).list(request, *args, **kwargs)
+        return deep_serialize(res.data)
+
     def list(self, request, *args, **kwargs):
+        if 'page' in request.query_params and hasattr(self, '_list_library_pymongo'):
+            paginated = self._list_library_pymongo(request, paginated=True)
+            if paginated is not None:
+                return response.Response(paginated)
+
         # 1. Check for Force Refresh (Frontend requested bypass)
         force_refresh = request.query_params.get('refresh', 'false').lower() == 'true'
         cache_key = self.get_cache_key()
@@ -521,15 +534,10 @@ class CachedListViewSetMixin(object):
 
         if force_refresh:
             print(f"⚡ Force Refresh: Bypassing cache for {self.__class__.__name__}")
-            res = super(CachedListViewSetMixin, self).list(request, *args, **kwargs)
-            
-            # Deep-convert all nested DRF types to plain Python before caching in Redis
-            data_to_cache = deep_serialize(res.data)
-            
+            data_to_cache = self._build_list_data(request, *args, **kwargs)
             cache.set(cache_key, data_to_cache, timeout=86400)
             self.__class__._local_cache[cache_key] = {'data': data_to_cache, 'time': now}
-            res.data = data_to_cache
-            return res
+            return response.Response(data_to_cache)
 
         # 2. Try Local Server Memory (Fastest - 0ms)
         local_entry = self.__class__._local_cache.get(cache_key)
@@ -542,19 +550,15 @@ class CachedListViewSetMixin(object):
             self.__class__._local_cache[cache_key] = {'data': cached_data, 'time': now}
             return response.Response(cached_data)
         
-        # 4. DB Fallback (Slow - 500ms+)
-        res = super(CachedListViewSetMixin, self).list(request, *args, **kwargs)
+        # 4. DB Fallback
+        data_to_cache = self._build_list_data(request, *args, **kwargs)
         timeout = 86400 if not isinstance(self, StudentSectionFilterMixin) else 3600
-        
-        # Deep-convert all nested DRF types to plain Python before caching in Redis
-        data_to_cache = deep_serialize(res.data)
 
         cache.set(cache_key, data_to_cache, timeout=timeout)
         
         # Populate local cache
         self.__class__._local_cache[cache_key] = {'data': data_to_cache, 'time': now}
-        res.data = data_to_cache
-        return res
+        return response.Response(data_to_cache)
 
     def perform_create(self, serializer):
         user_str = str(self.request.user.email or self.request.user.username or 'Admin') if self.request.user and self.request.user.is_authenticated else 'Admin'
@@ -861,6 +865,45 @@ class ChapterViewSet(CachedListViewSetMixin, viewsets.ModelViewSet):
     queryset = Chapter.objects.select_related('class_level', 'subject').all().order_by('-created_at')
     serializer_class = ChapterSerializer
     pagination_class = None
+
+    def _get_fast_list_data(self, request):
+        try:
+            from api.db_utils import get_db
+            from concurrent.futures import ThreadPoolExecutor
+
+            db = get_db()
+            if db is None:
+                return None
+
+            def _fmt_dt(dt):
+                return dt.isoformat().replace('+00:00', 'Z') if hasattr(dt, 'isoformat') else dt
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_chap = pool.submit(lambda: list(db['master_data_chapter'].find({}).sort('created_at', -1)))
+                f_cls = pool.submit(lambda: list(db['master_data_classlevel'].find({}, {'id': 1, 'name': 1})))
+                f_sub = pool.submit(lambda: list(db['master_data_subject'].find({}, {'id': 1, 'name': 1})))
+                chaps = f_chap.result()
+                cls_map = {d.get('id'): d.get('name') for d in f_cls.result()}
+                sub_map = {d.get('id'): d.get('name') for d in f_sub.result()}
+
+            return [{
+                'id': c.get('id'),
+                'class_level': c.get('class_level_id'),
+                'subject': c.get('subject_id'),
+                'name': c.get('name'),
+                'code': c.get('code'),
+                'order': c.get('sort_order', 0),
+                'is_active': bool(c.get('is_active', True)),
+                'created_by': c.get('created_by'),
+                'updated_by': c.get('updated_by'),
+                'created_at': _fmt_dt(c.get('created_at')),
+                'updated_at': _fmt_dt(c.get('updated_at')),
+                'class_level_name': cls_map.get(c.get('class_level_id')),
+                'subject_name': sub_map.get(c.get('subject_id')),
+            } for c in chaps]
+        except Exception as e:
+            print(f"[ChapterViewSet] PyMongo fast list fallback to ORM: {e}")
+            return None
 
     @action(detail=False, methods=['get'])
     def export(self, request):
@@ -1178,6 +1221,51 @@ class TopicViewSet(CachedListViewSetMixin, viewsets.ModelViewSet):
     queryset = Topic.objects.all()
     serializer_class = TopicSerializer
     pagination_class = None
+
+    def _get_fast_list_data(self, request):
+        if request.query_params.get('chapter'):
+            return None
+        try:
+            from api.db_utils import get_db
+            from concurrent.futures import ThreadPoolExecutor
+
+            db = get_db()
+            if db is None:
+                return None
+
+            def _fmt_dt(dt):
+                return dt.isoformat().replace('+00:00', 'Z') if hasattr(dt, 'isoformat') else dt
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_top = pool.submit(lambda: list(db['master_data_topic'].find({}).sort('created_at', -1)))
+                f_chap = pool.submit(lambda: list(db['master_data_chapter'].find({}, {'id': 1, 'name': 1})))
+                f_cls = pool.submit(lambda: list(db['master_data_classlevel'].find({}, {'id': 1, 'name': 1})))
+                f_sub = pool.submit(lambda: list(db['master_data_subject'].find({}, {'id': 1, 'name': 1})))
+                tops = f_top.result()
+                chap_map = {d.get('id'): d.get('name') for d in f_chap.result()}
+                cls_map = {d.get('id'): d.get('name') for d in f_cls.result()}
+                sub_map = {d.get('id'): d.get('name') for d in f_sub.result()}
+
+            return [{
+                'id': t.get('id'),
+                'chapter': t.get('chapter_id'),
+                'class_level': t.get('class_level_id'),
+                'subject': t.get('subject_id'),
+                'name': t.get('name'),
+                'code': t.get('code'),
+                'order': t.get('sort_order', 0),
+                'is_active': bool(t.get('is_active', True)),
+                'created_by': t.get('created_by'),
+                'updated_by': t.get('updated_by'),
+                'created_at': _fmt_dt(t.get('created_at')),
+                'updated_at': _fmt_dt(t.get('updated_at')),
+                'chapter_name': chap_map.get(t.get('chapter_id')),
+                'class_level_name': cls_map.get(t.get('class_level_id')),
+                'subject_name': sub_map.get(t.get('subject_id')),
+            } for t in tops]
+        except Exception as e:
+            print(f"[TopicViewSet] PyMongo fast list fallback to ORM: {e}")
+            return None
 
     def get_queryset(self):
         queryset = Topic.objects.select_related('chapter', 'class_level', 'subject').all().order_by('-created_at')
@@ -1622,12 +1710,246 @@ class LibraryItemViewSet(CachedListViewSetMixin, StudentSectionFilterMixin, view
     permission_classes = [permissions.IsAuthenticated]
     pagination_class = None
 
+    def _get_fast_list_data(self, request):
+        user = getattr(request, 'user', None)
+        if user and user.is_authenticated and getattr(user, 'user_type', '') == 'student':
+            return None
+        return self._list_library_pymongo(request, paginated=False)
+
+    def _list_library_pymongo(self, request, paginated=False):
+        try:
+            from api.db_utils import get_db
+            from django.core.files.storage import default_storage
+            from concurrent.futures import ThreadPoolExecutor
+
+            db = get_db()
+            if db is None:
+                return None
+
+            def _fmt_dt(dt):
+                if hasattr(dt, 'isoformat'):
+                    return dt.isoformat().replace('+00:00', 'Z')
+                return dt
+
+            def _file_url(path):
+                if not path:
+                    return None
+                s = str(path)
+                if s.startswith('http://') or s.startswith('https://'):
+                    return s
+                url = default_storage.url(s)
+                if url and url.startswith('/') and request is not None:
+                    return request.build_absolute_uri(url)
+                return url
+
+            col = db['master_data_libraryitem']
+            if paginated:
+                try:
+                    page_num = max(1, int(request.query_params.get('page', 1)))
+                except (TypeError, ValueError):
+                    page_num = 1
+                try:
+                    page_size = min(200, max(1, int(request.query_params.get('page_size', 20))))
+                except (TypeError, ValueError):
+                    page_size = 20
+
+                total_count = col.count_documents({})
+                total_pages = max(1, (total_count + page_size - 1) // page_size) if total_count > 0 else 1
+                if page_num > total_pages:
+                    page_num = total_pages
+                items = list(col.find({}).sort('created_at', -1).skip((page_num - 1) * page_size).limit(page_size))
+                item_ids = [it.get('id') for it in items if it.get('id') is not None]
+                id_filter = {'library_item_id': {'$in': item_ids}}
+                m2m_filter = {'libraryitem_id': {'$in': item_ids}}
+            else:
+                items = list(col.find({}).sort('created_at', -1))
+                id_filter = {}
+                m2m_filter = {}
+
+            with ThreadPoolExecutor(max_workers=14) as pool:
+                f_pdfs = pool.submit(lambda: list(db['master_data_librarypdf'].find(id_filter)))
+                f_videos = pool.submit(lambda: list(db['master_data_libraryvideo'].find(id_filter)))
+                f_dpps = pool.submit(lambda: list(db['master_data_librarydpp'].find(id_filter)))
+                f_sess = pool.submit(lambda: list(db['master_data_libraryitem_sessions'].find(m2m_filter)))
+                f_cls = pool.submit(lambda: list(db['master_data_libraryitem_class_levels'].find(m2m_filter)))
+                f_te = pool.submit(lambda: list(db['master_data_libraryitem_target_exams'].find(m2m_filter)))
+
+                f_s_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_session'].find({}, {'id': 1, 'name': 1})})
+                f_cl_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_classlevel'].find({}, {'id': 1, 'name': 1})})
+                f_sub_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_subject'].find({}, {'id': 1, 'name': 1})})
+                f_ch_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_chapter'].find({}, {'id': 1, 'name': 1})})
+                f_top_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_topic'].find({}, {'id': 1, 'name': 1})})
+                f_et_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_examtype'].find({}, {'id': 1, 'name': 1})})
+                f_te_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_targetexam'].find({}, {'id': 1, 'name': 1})})
+                f_sec_map = pool.submit(lambda: {d.get('id'): d.get('name') for d in db['master_data_mastersection'].find({}, {'id': 1, 'name': 1})})
+
+                pdfs_raw = f_pdfs.result()
+                videos_raw = f_videos.result()
+                dpps_raw = f_dpps.result()
+                m2m_sess = f_sess.result()
+                m2m_cls = f_cls.result()
+                m2m_te = f_te.result()
+
+                sess_map = f_s_map.result()
+                cls_map = f_cl_map.result()
+                sub_map = f_sub_map.result()
+                chap_map = f_ch_map.result()
+                top_map = f_top_map.result()
+                et_map = f_et_map.result()
+                te_map = f_te_map.result()
+                sec_map = f_sec_map.result()
+
+            pdfs_by_item = {}
+            for p in pdfs_raw:
+                lid = p.get('library_item_id')
+                if lid is None:
+                    continue
+                bucket = pdfs_by_item.setdefault(lid, [])
+                pid = p.get('id')
+                if any(x['id'] == pid for x in bucket):
+                    continue
+                bucket.append({
+                    'id': pid,
+                    'title': p.get('title'),
+                    'description': p.get('description'),
+                    'file': _file_url(p.get('file')),
+                    'thumbnail': _file_url(p.get('thumbnail')),
+                    'created_at': _fmt_dt(p.get('created_at')),
+                })
+
+            videos_by_item = {}
+            for v in videos_raw:
+                lid = v.get('library_item_id')
+                if lid is None:
+                    continue
+                bucket = videos_by_item.setdefault(lid, [])
+                vid = v.get('id')
+                if any(x['id'] == vid for x in bucket):
+                    continue
+                bucket.append({
+                    'id': vid,
+                    'title': v.get('title'),
+                    'description': v.get('description'),
+                    'video_link': v.get('video_link'),
+                    'video_file': _file_url(v.get('video_file')),
+                    'thumbnail': _file_url(v.get('thumbnail')),
+                    'created_at': _fmt_dt(v.get('created_at')),
+                })
+
+            dpps_by_item = {}
+            for d in dpps_raw:
+                lid = d.get('library_item_id')
+                if lid is None:
+                    continue
+                bucket = dpps_by_item.setdefault(lid, [])
+                did = d.get('id')
+                if any(x['id'] == did for x in bucket):
+                    continue
+                bucket.append({
+                    'id': did,
+                    'title': d.get('title'),
+                    'description': d.get('description'),
+                    'file': _file_url(d.get('file')),
+                    'thumbnail': _file_url(d.get('thumbnail')),
+                    'created_at': _fmt_dt(d.get('created_at')),
+                })
+
+            sess_by_item = {}
+            for row in m2m_sess:
+                lid = row.get('libraryitem_id')
+                sid = row.get('session_id')
+                if lid is not None and sid is not None:
+                    sess_by_item.setdefault(lid, []).append(sid)
+
+            cls_by_item = {}
+            for row in m2m_cls:
+                lid = row.get('libraryitem_id')
+                cid = row.get('classlevel_id')
+                if lid is not None and cid is not None:
+                    cls_by_item.setdefault(lid, []).append(cid)
+
+            te_by_item = {}
+            for row in m2m_te:
+                lid = row.get('libraryitem_id')
+                tid = row.get('targetexam_id')
+                if lid is not None and tid is not None:
+                    te_by_item.setdefault(lid, []).append(tid)
+
+            results = []
+            for doc in items:
+                iid = doc.get('id')
+                s_id = doc.get('session_id')
+                cl_id = doc.get('class_level_id')
+                sub_id = doc.get('subject_id')
+                ch_id = doc.get('chapter_id')
+                top_id = doc.get('topic_id')
+                et_id = doc.get('exam_type_id')
+                te_id = doc.get('target_exam_id')
+                sec_id = doc.get('section_id')
+
+                item_sess_ids = sess_by_item.get(iid, [])
+                item_cls_ids = cls_by_item.get(iid, [])
+                item_te_ids = te_by_item.get(iid, [])
+
+                results.append({
+                    'id': iid,
+                    'session_name': sess_map.get(s_id),
+                    'class_name': cls_map.get(cl_id),
+                    'subject_name': sub_map.get(sub_id),
+                    'chapter_name': chap_map.get(ch_id),
+                    'topic_name': top_map.get(top_id),
+                    'exam_type_name': et_map.get(et_id),
+                    'target_exam_name': te_map.get(te_id),
+                    'section_name': sec_map.get(sec_id),
+                    'session_names': [sess_map[x] for x in item_sess_ids if x in sess_map],
+                    'class_levels': [str(x) for x in item_cls_ids],
+                    'target_exams': [str(x) for x in item_te_ids],
+                    'target_exam_names': [te_map[x] for x in item_te_ids if x in te_map],
+                    'class_level_names': [cls_map[x] for x in item_cls_ids if x in cls_map],
+                    'pdfs': pdfs_by_item.get(iid, []),
+                    'videos': videos_by_item.get(iid, []),
+                    'dpps': dpps_by_item.get(iid, []),
+                    'name': doc.get('name'),
+                    'description': doc.get('description'),
+                    'thumbnail': _file_url(doc.get('thumbnail')),
+                    'pdf_file': _file_url(doc.get('pdf_file')),
+                    'video_link': doc.get('video_link'),
+                    'video_file': _file_url(doc.get('video_file')),
+                    'dpp_file': _file_url(doc.get('dpp_file')),
+                    'is_active': bool(doc.get('is_active', True)),
+                    'created_at': _fmt_dt(doc.get('created_at')),
+                    'updated_at': _fmt_dt(doc.get('updated_at')),
+                    'session': s_id,
+                    'class_level': cl_id,
+                    'subject': sub_id,
+                    'chapter': ch_id,
+                    'topic': top_id,
+                    'exam_type': et_id,
+                    'target_exam': te_id,
+                    'section': sec_id,
+                    'sessions': [str(x) for x in item_sess_ids],
+                    'questions': [],
+                })
+
+            if paginated:
+                return {
+                    'count': total_count,
+                    'page': page_num,
+                    'page_size': page_size,
+                    'total_pages': total_pages,
+                    'results': results,
+                }
+            return results
+        except Exception as e:
+            print(f"[LibraryItemViewSet] PyMongo fast list fallback to ORM: {e}")
+            return None
+
     def get_queryset(self):
         queryset = LibraryItem.objects.select_related(
             'session', 'class_level', 'subject', 'chapter', 'topic', 
             'exam_type', 'target_exam', 'section'
         ).prefetch_related(
-            'pdfs', 'videos', 'dpps', 'questions', 'sessions', 'target_exams', 'class_levels'
+            'pdfs', 'videos', 'dpps', 'sessions', 'target_exams', 'class_levels'
         )
             
         queryset = queryset.all().order_by('-created_at')

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { FileSearch, Search, RefreshCw, Users, FileText, ChevronLeft, ChevronRight, Trash2, Unlock, CheckCircle, Filter, Layers, UploadCloud, X, AlertTriangle, Edit3, CheckSquare, Download, FileSpreadsheet, Calendar, Clock } from 'lucide-react';
 import { useTheme } from '../../../context/ThemeContext';
 import { useAuth } from '../../../context/AuthContext';
@@ -22,7 +22,12 @@ const TestResponses = ({ isOMR = false }) => {
 
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
+    const [totalCount, setTotalCount] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
     const [isLoading, setIsLoading] = useState(true);
+    const pageCacheRef = useRef({});
+    const testsAbortRef = useRef(null);
+    const submissionsAbortRef = useRef(null);
     const [isSyncing, setIsSyncing] = useState(false);
     const [successModal, setSuccessModal] = useState({ isOpen: false, message: '' });
     const [generatingId, setGeneratingId] = useState(null);
@@ -43,6 +48,7 @@ const TestResponses = ({ isOMR = false }) => {
     const {
         searchTerm,
         setSearchTerm,
+        debouncedSearchTerm,
         selectedSessions,
         setSelectedSessions,
         selectedTargetExams,
@@ -69,6 +75,7 @@ const TestResponses = ({ isOMR = false }) => {
         filteredRecords: filteredTests,
         activeFiltersCount,
         handleClearAllFilters,
+        buildQueryParams,
     } = useTestFilters({
         tests,
         masterSessions,
@@ -77,6 +84,7 @@ const TestResponses = ({ isOMR = false }) => {
         masterCentres,
         isOMR,
         includeAllotmentStatus: false,
+        serverPaginated: true,
     });
 
     // Export Modal & Data state
@@ -194,46 +202,97 @@ const TestResponses = ({ isOMR = false }) => {
         toast.success('Centre-wise student count exported successfully!');
     };
 
-    const fetchTests = async (forceRefresh = false, silent = false) => {
-        const fetchKey = 'test-list';
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
-
-        if (forceRefresh) setIsSyncing(true);
-        else if (tests.length === 0) setIsLoading(true);
-
-        activeFetchKeysRef.current.add(fetchKey);
+    const fetchMasterDropdowns = useCallback(async () => {
         try {
             const apiUrl = getApiUrl();
             const authHeader = { headers: { Authorization: `Bearer ${token}` } };
-            const [testsRes, sessionsRes, targetExamsRes, classesRes, centresRes] = await Promise.all([
-                axios.get(`${apiUrl}/api/tests/${forceRefresh ? '?refresh=true' : ''}`, authHeader),
+            const [sessionsRes, targetExamsRes, classesRes, centresRes] = await Promise.all([
                 axios.get(`${apiUrl}/api/master-data/sessions/`, authHeader).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/target-exams/`, authHeader).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/master-data/classes/`, authHeader).catch(() => ({ data: [] })),
                 axios.get(`${apiUrl}/api/centres/`, authHeader).catch(() => ({ data: [] })),
             ]);
 
-            setTests(Array.isArray(testsRes.data) ? testsRes.data : (testsRes.data.results || []));
             setMasterSessions(Array.isArray(sessionsRes.data) ? sessionsRes.data : (sessionsRes.data.results || []));
             setMasterTargetExams(Array.isArray(targetExamsRes.data) ? targetExamsRes.data : (targetExamsRes.data.results || []));
             setMasterClassLevels(Array.isArray(classesRes.data) ? classesRes.data : (classesRes.data.results || []));
             setMasterCentres(Array.isArray(centresRes.data) ? centresRes.data : (centresRes.data.results || []));
+        } catch (err) {
+            console.error('Failed to fetch master dropdowns:', err);
+        }
+    }, [getApiUrl, token]);
+
+    const fetchTests = useCallback(async (forceRefresh = false, silent = false) => {
+        const params = buildQueryParams(currentPage, itemsPerPage, forceRefresh ? { refresh: 'true' } : {});
+        const cacheKey = params.toString();
+
+        if (forceRefresh) {
+            pageCacheRef.current = {};
+            setIsSyncing(true);
+        } else if (pageCacheRef.current[cacheKey]) {
+            const cached = pageCacheRef.current[cacheKey];
+            setTests(cached.results);
+            setTotalCount(cached.count);
+            setTotalPages(cached.totalPages);
+            setIsLoading(false);
+            return;
+        } else {
+            setIsLoading(true);
+        }
+
+        if (testsAbortRef.current) {
+            testsAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        testsAbortRef.current = controller;
+
+        try {
+            const apiUrl = getApiUrl();
+            const res = await axios.get(`${apiUrl}/api/tests/?${cacheKey}`, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: controller.signal,
+            });
+
+            const payload = res.data;
+            const list = Array.isArray(payload) ? payload : (payload.results || []);
+            const count = Array.isArray(payload) ? payload.length : (payload.count ?? list.length);
+            const pages = Array.isArray(payload) ? Math.max(1, Math.ceil(list.length / itemsPerPage)) : (payload.total_pages ?? Math.max(1, Math.ceil(count / itemsPerPage)));
+
+            if (!forceRefresh) {
+                pageCacheRef.current[cacheKey] = { results: list, count, totalPages: pages };
+            } else {
+                const cleanParams = buildQueryParams(currentPage, itemsPerPage);
+                pageCacheRef.current[cleanParams.toString()] = { results: list, count, totalPages: pages };
+            }
+
+            setTests(list);
+            setTotalCount(count);
+            setTotalPages(pages);
 
             if (forceRefresh && !silent) toast.success('ERP Data Synchronized Successfully!');
         } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
             console.error('Error fetching tests:', err);
             if (forceRefresh && !silent) toast.error('Failed to sync with ERP');
         } finally {
             setIsLoading(false);
             setIsSyncing(false);
-            activeFetchKeysRef.current.delete(fetchKey);
         }
-    };
+    }, [buildQueryParams, currentPage, itemsPerPage, getApiUrl, token]);
+
+    useEffect(() => {
+        fetchMasterDropdowns();
+    }, [fetchMasterDropdowns]);
 
     useEffect(() => {
         fetchTests();
+    }, [fetchTests]);
 
-        const handleTestsUpdated = () => fetchTests(true);
+    useEffect(() => {
+        const handleTestsUpdated = () => {
+            pageCacheRef.current = {};
+            fetchTests(true, true);
+        };
         if (typeof window !== 'undefined') {
             window.addEventListener('tests-updated', handleTestsUpdated);
         }
@@ -241,16 +300,18 @@ const TestResponses = ({ isOMR = false }) => {
             if (typeof window !== 'undefined') {
                 window.removeEventListener('tests-updated', handleTestsUpdated);
             }
+            testsAbortRef.current?.abort();
+            submissionsAbortRef.current?.abort();
         };
-    }, []);
+    }, [fetchTests]);
 
-    // Reset page on filter change
+    // Reset page on filter or page size change
     useEffect(() => {
         setCurrentPage(1);
-    }, [searchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedCompletion, startDate, endDate, dateFilterType]);
+    }, [debouncedSearchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedCompletion, startDate, endDate, dateFilterType, itemsPerPage]);
 
-    const pageCount = Math.ceil(filteredTests.length / itemsPerPage);
-    const currentTests = filteredTests.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+    const pageCount = Math.max(1, totalPages);
+    const currentTests = tests;
 
     // Drag to Scroll Logic
     const tableContainerRef = useRef(null);
@@ -289,11 +350,23 @@ const TestResponses = ({ isOMR = false }) => {
     const [isSubmissionsLoading, setIsSubmissionsLoading] = useState(false);
     const [allottedSections, setAllottedSections] = useState([]);
 
-    // Student search & filter
+    // Student search & filter (server-side paginated)
     const [studentSearch, setStudentSearch] = useState('');
+    const [debouncedStudentSearch, setDebouncedStudentSearch] = useState('');
     const [studentFilter, setStudentFilter] = useState('all'); // 'all', 'attempted', 'not_attempted', 'in_progress'
     const [studentCurrentPage, setStudentCurrentPage] = useState(1);
+    const [studentTotalCount, setStudentTotalCount] = useState(0);
+    const [studentTotalPages, setStudentTotalPages] = useState(1);
+    const [studentAttemptedCount, setStudentAttemptedCount] = useState(0);
+    const [studentTotalAll, setStudentTotalAll] = useState(0);
     const studentItemsPerPage = 50;
+
+    useEffect(() => {
+        const timer = setTimeout(() => {
+            setDebouncedStudentSearch(studentSearch.trim());
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [studentSearch]);
 
     const handleViewCentres = async (test) => {
         const fetchKey = `centres-${test.id}`;
@@ -317,75 +390,90 @@ const TestResponses = ({ isOMR = false }) => {
         }
     };
 
-    const handleViewSubmissions = async (centre, forceRefresh = false) => {
-        const fetchKey = `submissions-${selectedTest.id}-${centre.centre_details?.code}-${forceRefresh}`;
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
+    const fetchSubmissionsPage = useCallback(async (centre, pageNum, statusFilter, searchVal, forceRefresh = false) => {
+        if (!selectedTest?.id || !centre?.centre_details?.code) return;
 
-        setSubmissions([]); // Clear previous to prevent flickering
-        setSelectedCentre(centre);
-        setViewMode('STUDENTS');
-        setStudentSearch('');
-        setStudentFilter('all');
-        setStudentCurrentPage(1);
+        if (submissionsAbortRef.current) {
+            submissionsAbortRef.current.abort();
+        }
+        const controller = new AbortController();
+        submissionsAbortRef.current = controller;
+
         setIsSubmissionsLoading(true);
-        activeFetchKeysRef.current.add(fetchKey);
         try {
             const apiUrl = getApiUrl();
-            const res = await axios.get(`${apiUrl}/api/tests/${selectedTest.id}/submissions/?centre_code=${centre.centre_details?.code}${forceRefresh ? '&refresh=true' : ''}`, {
-                headers: { Authorization: `Bearer ${token}` }
+            const params = new URLSearchParams({
+                centre_code: centre.centre_details.code,
+                page: String(pageNum),
+                page_size: String(studentItemsPerPage),
             });
-            setSubmissions(res.data.data || []);
-            setAllottedSections(res.data.allotted_sections || []);
+            if (statusFilter && statusFilter !== 'all') {
+                params.set('status', statusFilter);
+            }
+            if (searchVal) {
+                params.set('search', searchVal);
+            }
+            if (forceRefresh) {
+                params.set('refresh', 'true');
+            }
+            const res = await axios.get(`${apiUrl}/api/tests/${selectedTest.id}/submissions/?${params.toString()}`, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: controller.signal,
+            });
+            const data = res.data || {};
+            const rows = data.data || [];
+            setSubmissions(rows);
+            setAllottedSections(data.allotted_sections || []);
+            setStudentTotalCount(data.count ?? rows.length);
+            setStudentTotalPages(data.total_pages ?? Math.max(1, Math.ceil((data.count ?? rows.length) / studentItemsPerPage)));
+            setStudentAttemptedCount(data.attempted_count ?? 0);
+            setStudentTotalAll(data.total_all ?? (data.count ?? rows.length));
         } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
             console.error('Error fetching submissions:', err);
             toast.error('Failed to sync ERP data');
         } finally {
             setIsSubmissionsLoading(false);
-            activeFetchKeysRef.current.delete(fetchKey);
         }
+    }, [selectedTest?.id, studentItemsPerPage, getApiUrl, token]);
+
+    const handleViewSubmissions = (centre, forceRefresh = false) => {
+        if (forceRefresh) {
+            fetchSubmissionsPage(centre, studentCurrentPage, studentFilter, debouncedStudentSearch, true);
+            return;
+        }
+        setSubmissions([]); // Clear previous to prevent flickering
+        setSelectedCentre(centre);
+        setViewMode('STUDENTS');
+        setStudentSearch('');
+        setDebouncedStudentSearch('');
+        setStudentFilter('all');
+        setStudentCurrentPage(1);
+        setStudentTotalCount(0);
+        setStudentTotalPages(1);
+        setStudentAttemptedCount(0);
+        setStudentTotalAll(0);
     };
+
+    useEffect(() => {
+        if (viewMode === 'STUDENTS' && selectedTest?.id && selectedCentre?.centre_details?.code) {
+            fetchSubmissionsPage(selectedCentre, studentCurrentPage, studentFilter, debouncedStudentSearch, false);
+        }
+    }, [viewMode, selectedTest?.id, selectedCentre?.centre_details?.code, studentCurrentPage, studentFilter, debouncedStudentSearch, fetchSubmissionsPage]);
 
     // Robust helper for status checks
     const getNormalizedStatus = (s) => (s || '').toString().trim().toLowerCase();
 
-    // Memoized filtered list for performance and consistency
-    const filteredSubmissions = useMemo(() => {
-        return submissions.filter(sub => {
-            const status = getNormalizedStatus(sub.status);
-
-            // 1. Status Filter
-            if (studentFilter === 'attempted') {
-                if (status === 'available') return false;
-            } else if (studentFilter === 'not_attempted') {
-                if (status !== 'available') return false;
-            } else if (studentFilter === 'in_progress') {
-                if (status !== 'in progress') return false;
-            }
-
-            // 2. Search Filter
-            if (studentSearch) {
-                const q = studentSearch.toLowerCase();
-                return (
-                    sub.student_name?.toLowerCase().includes(q) ||
-                    sub.email?.toLowerCase().includes(q) ||
-                    sub.enroll_number?.toLowerCase().includes(q) ||
-                    sub.username?.toLowerCase().includes(q)
-                );
-            }
-            return true;
-        });
-    }, [submissions, studentFilter, studentSearch]);
-
     // Reset student page on filter change
     useEffect(() => {
         setStudentCurrentPage(1);
-    }, [studentSearch, studentFilter]);
+    }, [debouncedStudentSearch, studentFilter]);
 
-    const studentPageCount = Math.ceil(filteredSubmissions.length / studentItemsPerPage);
-    const currentSubmissions = filteredSubmissions.slice((studentCurrentPage - 1) * studentItemsPerPage, studentCurrentPage * studentItemsPerPage);
+    const studentPageCount = Math.max(1, studentTotalPages);
+    const currentSubmissions = submissions;
 
-    const attemptedCountSummary = useMemo(() => submissions.filter(s => getNormalizedStatus(s.status) !== 'available').length, [submissions]);
-    const showingCountSummary = filteredSubmissions.length;
+    const attemptedCountSummary = studentAttemptedCount;
+    const showingCountSummary = studentTotalCount;
 
     const handleUploadExcel = async () => {
         if (!uploadFile || !uploadModal.testId) {
@@ -705,8 +793,8 @@ const TestResponses = ({ isOMR = false }) => {
                         setSelectedCompletion={setSelectedCompletion}
                         activeFiltersCount={activeFiltersCount}
                         onClearAll={handleClearAllFilters}
-                        totalCount={tests.length}
-                        filteredCount={filteredTests.length}
+                        totalCount={totalCount}
+                        filteredCount={totalCount}
                         isDarkMode={isDarkMode}
                         headerTitle="Test Response Analysis"
                         headerSubtitle="Track student participation and responses across centres"
@@ -898,7 +986,7 @@ const TestResponses = ({ isOMR = false }) => {
                                         </select>
                                     </div>
                                     <div className={`text-[10px] font-black uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-                                        Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, filteredTests.length)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{filteredTests.length}</span> results
+                                        Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, totalCount)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{totalCount}</span> results
                                     </div>
                                 </div>
 
@@ -1076,7 +1164,7 @@ const TestResponses = ({ isOMR = false }) => {
             )}
 
             {viewMode === 'STUDENTS' && (() => {
-                const notStartedCount = submissions.length - attemptedCountSummary;
+                const notStartedCount = Math.max(0, studentTotalAll - attemptedCountSummary);
 
                 return (
                     <div className="animate-in fade-in slide-in-from-right-4 duration-500">
@@ -1162,7 +1250,7 @@ const TestResponses = ({ isOMR = false }) => {
                                         </tr>
                                     </thead>
                                     <tbody className={`divide-y ${isDarkMode ? 'divide-white/5' : 'divide-slate-50'}`}>
-                                        {isSubmissionsLoading && submissions.length === 0 ? (
+                                        {isSubmissionsLoading ? (
                                             Array(5).fill(0).map((_, i) => (
                                                 <tr key={i} className="animate-pulse">
                                                     <td colSpan="9" className="py-8 px-6">
@@ -1170,7 +1258,7 @@ const TestResponses = ({ isOMR = false }) => {
                                                     </td>
                                                 </tr>
                                             ))
-                                        ) : filteredSubmissions.length === 0 ? (
+                                        ) : currentSubmissions.length === 0 ? (
                                             <tr>
                                                 <td colSpan="9" className="py-20 text-center opacity-20 font-black uppercase tracking-widest">No Students Found</td>
                                             </tr>
@@ -1182,7 +1270,7 @@ const TestResponses = ({ isOMR = false }) => {
                                             return (
                                                 <tr key={sub.student_id ? `${sub.student_id}-${index}` : `erp-${index}`} className={`group transition-all ${hasSession ? (isDarkMode ? 'hover:bg-white/2' : 'hover:bg-blue-50/5') : ''
                                                     }`}>
-                                                    <td className="py-5 px-6 text-xs text-center font-black opacity-30">{index + 1}</td>
+                                                    <td className="py-5 px-6 text-xs text-center font-black opacity-30">{(studentCurrentPage - 1) * studentItemsPerPage + index + 1}</td>
                                                     <td className="py-5 px-6">
                                                         <div className="flex flex-col">
                                                             <span className="text-xs font-black uppercase tracking-tight">{sub.student_name}</span>
@@ -1282,7 +1370,7 @@ const TestResponses = ({ isOMR = false }) => {
                         {studentPageCount > 1 && (
                             <div className={`mt-4 p-4 flex flex-col sm:flex-row items-center justify-between gap-4 border-t ${isDarkMode ? 'border-white/5' : 'border-slate-200'}`}>
                                 <div className={`text-xs font-bold uppercase tracking-wider ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-                                    Showing {(studentCurrentPage - 1) * studentItemsPerPage + 1} to {Math.min(studentCurrentPage * studentItemsPerPage, filteredSubmissions.length)} of {filteredSubmissions.length} Students
+                                    Showing {(studentCurrentPage - 1) * studentItemsPerPage + 1} to {Math.min(studentCurrentPage * studentItemsPerPage, studentTotalCount)} of {studentTotalCount} Students
                                 </div>
                                 
                                 <div className="flex items-center gap-2">

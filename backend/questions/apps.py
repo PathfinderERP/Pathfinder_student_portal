@@ -16,9 +16,33 @@ class QuestionsConfig(AppConfig):
                 return
 
             def _warm():
-                time.sleep(12)
+                time.sleep(3)
                 try:
+                    from types import SimpleNamespace
+                    from rest_framework.test import APIRequestFactory, force_authenticate
                     from django.core.cache import cache
+                    from questions.views import QuestionViewSet
+
+                    factory = APIRequestFactory()
+                    admin_stub = SimpleNamespace(is_authenticated=True, is_staff=True, is_superuser=True)
+
+                    # Warm stats & default paginated Page 1 immediately
+                    try:
+                        s_req = factory.get('/api/questions/stats/')
+                        force_authenticate(s_req, user=admin_stub)
+                        QuestionViewSet.as_view({'get': 'stats'})(s_req)
+                    except Exception as se:
+                        print(f"[STARTUP] Question stats warm error: {se}")
+
+                    try:
+                        p_req = factory.get('/api/questions/', {'sort_by': 'newest', 'page': '1', 'page_size': '20'})
+                        force_authenticate(p_req, user=admin_stub)
+                        QuestionViewSet.as_view({'get': 'list'})(p_req)
+                        print("[STARTUP] Question Bank Page 1 & stats warmed.")
+                    except Exception as pe:
+                        print(f"[STARTUP] Question page 1 warm error: {pe}")
+
+                    time.sleep(9)
                     cache_key = "question_bank_all_v1"
                     if not cache.get(cache_key):
                         print("[STARTUP] Warming Question Bank cache in background...")

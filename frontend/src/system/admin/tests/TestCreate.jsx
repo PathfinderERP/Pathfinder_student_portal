@@ -207,9 +207,14 @@ const TestCreate = ({ isOMR = false }) => {
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
     const [data, setData] = useState([]);
-    const [isLoading, setIsLoading] = useState(false);
+    const [totalCount, setTotalCount] = useState(0);
+    const [pageCount, setPageCount] = useState(1);
+    const [isLoading, setIsLoading] = useState(true);
     const [isActionLoading, setIsActionLoading] = useState(false);
     const [error, setError] = useState(null);
+    const pageCacheRef = useRef(new Map());
+    const abortControllerRef = useRef(null);
+    const latestRequestIdRef = useRef(0);
 
     // Master data caching & deduplication
     const activeFetchKeysRef = useRef(new Set()); // Track in-flight request keys
@@ -246,6 +251,7 @@ const TestCreate = ({ isOMR = false }) => {
         filteredRecords,
         activeFiltersCount,
         handleClearAllFilters,
+        buildQueryParams,
     } = useTestFilters({
         tests: data,
         masterSessions: sessions,
@@ -254,6 +260,7 @@ const TestCreate = ({ isOMR = false }) => {
         masterCentres: masterCentres,
         isOMR,
         includeAllotmentStatus: false,
+        serverPaginated: true,
     });
 
     // Modal State
@@ -456,42 +463,78 @@ const TestCreate = ({ isOMR = false }) => {
 
 
     const fetchData = useCallback(async (force = false) => {
-        if (!force && data.length > 0) return;
-        
-        const fetchKey = 'tests-list';
-        if (activeFetchKeysRef.current.has(fetchKey)) return;
+        const apiUrl = getApiUrl();
+        const config = getAuthConfig();
+        if (!config.headers) return;
+
+        if (force) {
+            pageCacheRef.current.clear();
+        }
+
+        const params = buildQueryParams(currentPage, itemsPerPage);
+        const cacheKey = params.toString();
+
+        if (!force && pageCacheRef.current.has(cacheKey)) {
+            const cached = pageCacheRef.current.get(cacheKey);
+            setData(cached.results);
+            setTotalCount(cached.count);
+            setPageCount(cached.totalPages);
+            setIsLoading(false);
+            return;
+        }
+
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        const requestId = ++latestRequestIdRef.current;
 
         setIsLoading(true);
         setError(null);
-        activeFetchKeysRef.current.add(fetchKey);
-        
-        try {
-            const apiUrl = getApiUrl();
-            const config = getAuthConfig();
-            if (!config.headers) return;
 
-            const url = force ? `${apiUrl}/api/tests/?refresh=true` : `${apiUrl}/api/tests/`;
-            const response = await axios.get(url, config);
-            setData(Array.isArray(response.data) ? response.data : (response.data.results || []));
+        try {
+            const url = `${apiUrl}/api/tests/?${cacheKey}${force ? '&refresh=true' : ''}`;
+            const response = await axios.get(url, { ...config, signal: controller.signal });
+            if (requestId !== latestRequestIdRef.current) return;
+
+            const respData = response.data;
+            const results = Array.isArray(respData) ? respData : (respData.results || []);
+            const count = typeof respData?.count === 'number' ? respData.count : results.length;
+            const totalPages = typeof respData?.total_pages === 'number'
+                ? Math.max(1, respData.total_pages)
+                : Math.max(1, Math.ceil(count / itemsPerPage));
+
+            pageCacheRef.current.set(cacheKey, { results, count, totalPages });
+            setData(results);
+            setTotalCount(count);
+            setPageCount(totalPages);
         } catch (err) {
+            if (axios.isCancel?.(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
+                return;
+            }
             console.error('Failed to fetch test data:', err);
             setError('Failed to load test management data.');
         } finally {
-            setIsLoading(false);
-            activeFetchKeysRef.current.delete(fetchKey);
+            if (requestId === latestRequestIdRef.current) {
+                setIsLoading(false);
+            }
         }
-    }, [getApiUrl, getAuthConfig, data.length]);
+    }, [getApiUrl, getAuthConfig, buildQueryParams, currentPage, itemsPerPage]);
 
     // Reset page on filter change
     useEffect(() => {
         setCurrentPage(1);
     }, [searchTerm, selectedSessions, selectedTargetExams, selectedClassLevels, selectedCentres, selectedCompletion]);
 
-    // Load test list and master data on mount
+    // Load paginated test list on page/filter change and master data on mount
     useEffect(() => {
         fetchData();
+    }, [fetchData]);
+
+    useEffect(() => {
         fetchMasterData();
-    }, [fetchData, fetchMasterData]);
+    }, [fetchMasterData]);
 
     useEffect(() => {
         const handleMasterDataUpdated = async (event) => {
@@ -597,6 +640,8 @@ const TestCreate = ({ isOMR = false }) => {
             const apiUrl = getApiUrl();
             await axios.delete(`${apiUrl}/api/tests/${id}/`, getAuthConfig());
             dispatchTestsUpdated();
+            pageCacheRef.current.clear();
+            fetchData(true);
         } catch (err) {
             alert('Failed to delete test');
             fetchData(true); // Revert on error
@@ -619,6 +664,7 @@ const TestCreate = ({ isOMR = false }) => {
                 { is_completed: newStatus },
                 getAuthConfig()
             );
+            pageCacheRef.current.clear();
             dispatchTestsUpdated();
         } catch (err) {
             toast.error('Failed to update status');
@@ -650,6 +696,8 @@ const TestCreate = ({ isOMR = false }) => {
                 setData(prev => prev.map(d => d.id === selectedItem.id ? result.data : d));
             }
             dispatchTestsUpdated();
+            pageCacheRef.current.clear();
+            fetchData(true);
             setIsModalOpen(false);
         } catch (err) {
             alert(`Failed to ${modalMode} test: ` + (err.response?.data?.code || err.message));
@@ -658,8 +706,7 @@ const TestCreate = ({ isOMR = false }) => {
         }
     };
 
-    const pageCount = Math.ceil(filteredRecords.length / itemsPerPage);
-    const currentRecords = filteredRecords.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+    const currentRecords = data;
 
     const renderContent = () => (
         <div className="space-y-8">
@@ -683,8 +730,8 @@ const TestCreate = ({ isOMR = false }) => {
                 setSelectedCompletion={setSelectedCompletion}
                 activeFiltersCount={activeFiltersCount}
                 onClearAll={handleClearAllFilters}
-                totalCount={data.length}
-                filteredCount={filteredRecords.length}
+                totalCount={totalCount}
+                filteredCount={totalCount}
                 isDarkMode={isDarkMode}
                 headerTitle="Test Management"
                 headerSubtitle="Create and configure entrance and academic tests."
@@ -863,7 +910,7 @@ const TestCreate = ({ isOMR = false }) => {
             </div>
 
             {/* Pagination Footer */}
-            {filteredRecords.length > 0 && (
+            {totalCount > 0 && (
                 <div className={`px-8 py-5 border-t flex flex-col sm:flex-row justify-between items-center gap-6 mt-6 ${isDarkMode ? 'bg-white/5 border-white/5' : 'bg-slate-50/50 border-slate-100'}`}>
                     <div className="flex items-center gap-8">
                         <div className="flex items-center gap-3">
@@ -877,7 +924,7 @@ const TestCreate = ({ isOMR = false }) => {
                             </select>
                         </div>
                         <div className={`text-[10px] font-black uppercase tracking-widest ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-                            Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, filteredRecords.length)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{filteredRecords.length}</span> results
+                            Showing <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{(currentPage - 1) * itemsPerPage + 1}</span> to <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{Math.min(currentPage * itemsPerPage, totalCount)}</span> of <span className={isDarkMode ? 'text-white' : 'text-slate-900'}>{totalCount}</span> results
                         </div>
                     </div>
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import axios from 'axios';
 import { useAuth } from '../../../context/AuthContext';
 import { Search, Loader2, Eye, ChevronDown, ChevronUp, ChevronRight, Filter, Clock, FileText, Target, CheckCircle2, Download } from 'lucide-react';
@@ -112,87 +112,100 @@ export default function ChapterTestResultsAdmin({ isDarkMode }) {
     // Pagination state
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage] = useState(20);
+    const [totalCount, setTotalCount] = useState(0);
+    const [totalPages, setTotalPages] = useState(1);
+    const [filtersMeta, setFiltersMeta] = useState({ classes: [], centres: [], exams: [] });
+    const [debouncedSearch, setDebouncedSearch] = useState('');
     const [jumpToPage, setJumpToPage] = useState('');
+    const pageCacheRef = useRef({});
+    const abortControllerRef = useRef(null);
 
     useEffect(() => {
-        fetchResults();
-    }, [token, getApiUrl]);
+        const timer = setTimeout(() => {
+            if (!selectedStudent) {
+                setDebouncedSearch(searchTerm.trim());
+            }
+        }, 350);
+        return () => clearTimeout(timer);
+    }, [searchTerm, selectedStudent]);
 
-    const fetchResults = async () => {
+    const fetchResults = useCallback(async (force = false) => {
+        if (!token) return;
+        const params = new URLSearchParams({
+            grouped: 'true',
+            page: String(currentPage),
+            page_size: String(itemsPerPage),
+        });
+        if (debouncedSearch) params.set('search', debouncedSearch);
+        if (selectedClass) params.set('class_name', selectedClass);
+        if (selectedCentre) params.set('centre', selectedCentre);
+        if (selectedExam) params.set('exam', selectedExam);
+        if (reviewFilter) params.set('review', reviewFilter);
+
+        const cacheKey = params.toString();
+
+        if (force) {
+            pageCacheRef.current = {};
+        } else if (pageCacheRef.current[cacheKey]) {
+            const cached = pageCacheRef.current[cacheKey];
+            setResults(cached.results);
+            setTotalCount(cached.count);
+            setTotalPages(cached.totalPages);
+            if (cached.filtersMeta) setFiltersMeta(cached.filtersMeta);
+            setLoading(false);
+            return;
+        }
+
+        if (abortControllerRef.current) {
+            abortControllerRef.current.abort();
+        }
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         try {
             setLoading(true);
-            const response = await axios.get(`${getApiUrl()}/api/chapter-tests/results/`, {
-                headers: { Authorization: `Bearer ${token}` }
+            const response = await axios.get(`${getApiUrl()}/api/chapter-tests/results/?${cacheKey}`, {
+                headers: { Authorization: `Bearer ${token}` },
+                signal: controller.signal,
             });
-            setResults(response.data);
+            const payload = response.data;
+            const list = Array.isArray(payload) ? payload : (payload.results || []);
+            const count = Array.isArray(payload) ? payload.length : (payload.count ?? list.length);
+            const pages = Array.isArray(payload) ? Math.max(1, Math.ceil(list.length / itemsPerPage)) : (payload.total_pages ?? Math.max(1, Math.ceil(count / itemsPerPage)));
+            const meta = payload?.filters_meta || { classes: [], centres: [], exams: [] };
+
+            pageCacheRef.current[cacheKey] = { results: list, count, totalPages: pages, filtersMeta: meta };
+            setResults(list);
+            setTotalCount(count);
+            setTotalPages(pages);
+            setFiltersMeta(meta);
         } catch (error) {
+            if (axios.isCancel?.(error) || error.name === 'CanceledError' || error.code === 'ERR_CANCELED') return;
             console.error("Failed to fetch chapter test results", error);
         } finally {
             setLoading(false);
         }
-    };
+    }, [token, getApiUrl, currentPage, itemsPerPage, debouncedSearch, selectedClass, selectedCentre, selectedExam, reviewFilter]);
 
-    const groupedStudents = useMemo(() => {
-        const map = new Map();
-        results.forEach(r => {
-            const key = r.student || r.student_name; // Fallback to name if id not present
-            if (!map.has(key)) {
-                map.set(key, {
-                    studentId: key,
-                    studentName: r.first_name || r.student_name,
-                    lastName: r.last_name || '',
-                    email: r.email || r.student_name,
-                    admissionNumber: r.admission_number,
-                    centreName: r.centre_name || 'No Centre',
-                    className: r.class_name || 'No Class',
-                    targetExam: r.target_exam || 'No Exam',
-                    totalTests: 0,
-                    totalScore: 0,
-                    totalQuestions: 0,
-                    lastTestDate: r.created_at,
-                    tests: []
-                });
-            }
-            
-            const studentData = map.get(key);
-            studentData.totalTests += 1;
-            studentData.totalScore += r.score || 0;
-            studentData.totalQuestions += r.total_questions || 0;
-            studentData.tests.push(r);
-            
-            if (new Date(r.created_at) > new Date(studentData.lastTestDate)) {
-                studentData.lastTestDate = r.created_at;
-            }
-        });
-        
-        // Sort by last test date descending
-        return Array.from(map.values()).sort((a, b) => new Date(b.lastTestDate) - new Date(a.lastTestDate));
-    }, [results]);
-
-    const uniqueClasses = [...new Set(groupedStudents.map(s => s.className))].filter(Boolean);
-    const uniqueCentres = [...new Set(groupedStudents.map(s => s.centreName))].filter(Boolean);
-    const uniqueExams = [...new Set(groupedStudents.map(s => s.targetExam))].filter(Boolean);
-
-    const filteredStudents = groupedStudents.filter(s => {
-        const matchSearch = s.studentName?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-                            s.admissionNumber?.toLowerCase().includes(searchTerm.toLowerCase());
-        const matchClass = selectedClass ? s.className === selectedClass : true;
-        const matchCentre = selectedCentre ? s.centreName === selectedCentre : true;
-        const matchExam = selectedExam ? s.targetExam === selectedExam : true;
-        const hasReviewed = s.tests.some(t => t.reflections && Object.keys(t.reflections).length > 0);
-        const matchReview = reviewFilter === 'reviewed' ? hasReviewed : reviewFilter === 'pending' ? !hasReviewed : true;
-        
-        return matchSearch && matchClass && matchCentre && matchExam && matchReview;
-    });
-
-    // Pagination logic
-    const totalPages = Math.ceil(filteredStudents.length / itemsPerPage);
-    const paginatedStudents = filteredStudents.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
-
-    // Reset pagination when filters change
     useEffect(() => {
-        setCurrentPage(1);
-    }, [searchTerm, selectedClass, selectedCentre, selectedExam, selectedSubject, selectedChapter, reviewFilter]);
+        fetchResults();
+        return () => {
+            abortControllerRef.current?.abort();
+        };
+    }, [fetchResults]);
+
+    const uniqueClasses = filtersMeta.classes || [];
+    const uniqueCentres = filtersMeta.centres || [];
+    const uniqueExams = filtersMeta.exams || [];
+
+    const paginatedStudents = results;
+
+    // Reset pagination when summary filters change
+    useEffect(() => {
+        if (!selectedStudent) {
+            setCurrentPage(1);
+        }
+    }, [debouncedSearch, selectedClass, selectedCentre, selectedExam, reviewFilter, selectedStudent]);
 
     const handleJumpToPage = (e) => {
         e.preventDefault();
@@ -282,7 +295,7 @@ export default function ChapterTestResultsAdmin({ isDarkMode }) {
                     <p className={`text-sm mt-1 ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>Monitor student performance in practice chapter tests.</p>
                 </div>
                 {!selectedStudent && (
-                    <button onClick={fetchResults} className={`p-2 rounded-[5px] ${isDarkMode ? 'bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700' : 'bg-slate-100 text-slate-600 hover:text-slate-900 hover:bg-slate-200'}`}>
+                    <button onClick={() => fetchResults(true)} className={`p-2 rounded-[5px] ${isDarkMode ? 'bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-700' : 'bg-slate-100 text-slate-600 hover:text-slate-900 hover:bg-slate-200'}`}>
                         Refresh
                     </button>
                 )}
@@ -457,7 +470,7 @@ export default function ChapterTestResultsAdmin({ isDarkMode }) {
                     </div>
                 ) : !selectedStudent ? (
                     // SUMMARY VIEW
-                    filteredStudents.length === 0 ? (
+                    paginatedStudents.length === 0 ? (
                         <div className={`text-center py-12 text-sm ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
                             No students found.
                         </div>
@@ -543,7 +556,7 @@ export default function ChapterTestResultsAdmin({ isDarkMode }) {
                             {totalPages > 1 && (
                                 <div className={`p-4 border-t flex flex-col md:flex-row items-center justify-between gap-4 ${isDarkMode ? 'border-white/5 bg-slate-900/50' : 'border-slate-200 bg-slate-50'}`}>
                                     <div className={`text-sm ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
-                                        Showing {((currentPage - 1) * itemsPerPage) + 1} to {Math.min(currentPage * itemsPerPage, filteredStudents.length)} of {filteredStudents.length} students
+                                        Showing {((currentPage - 1) * itemsPerPage) + 1} to {Math.min(currentPage * itemsPerPage, totalCount)} of {totalCount} students
                                     </div>
                                     
                                     <div className="flex items-center gap-4">
