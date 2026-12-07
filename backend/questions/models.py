@@ -64,7 +64,7 @@ class Question(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ['-created_at']
+        ordering = ['-created_at', '-_id']
 
     def __str__(self):
         return f"{self.question_type} - {self.subject.name if self.subject else 'No Subject'}"
@@ -80,7 +80,7 @@ class QuestionImage(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ['-created_at']
+        ordering = ['-created_at', '-_id']
 
     def __str__(self):
         return f"Image - {self.subject.name if self.subject else 'Global'} - {self.created_at}"

@@ -250,7 +250,7 @@ class QuestionViewSet(viewsets.ModelViewSet):
         sort_dir = 1 if sort_by == 'oldest' else -1
 
         if str(request.query_params.get('ids_only', '')).lower() == 'true':
-            ids = [str(d['_id']) for d in col.find(mongo_query, {'_id': 1}).sort('created_at', sort_dir)]
+            ids = [str(d['_id']) for d in col.find(mongo_query, {'_id': 1}).sort([('created_at', sort_dir), ('_id', sort_dir)])]
             payload = {'ids': ids, 'count': len(ids)}
             cache.set(page_cache_key, payload, 3600)
             return Response(payload)
@@ -271,7 +271,7 @@ class QuestionViewSet(viewsets.ModelViewSet):
             page_num = total_pages
 
         skip = (page_num - 1) * page_size
-        docs = list(col.find(mongo_query).sort('created_at', sort_dir).skip(skip).limit(page_size))
+        docs = list(col.find(mongo_query).sort([('created_at', sort_dir), ('_id', sort_dir)]).skip(skip).limit(page_size))
         results = [self._serialize_mongo_question(d) for d in docs]
 
         payload = {
@@ -833,8 +833,8 @@ class QuestionViewSet(viewsets.ModelViewSet):
         return s
 
     @classmethod
-    def _prepare_mongo_question_fields(cls, data, partial=False):
-        now = timezone.now()
+    def _prepare_mongo_question_fields(cls, data, partial=False, now=None):
+        now = now or timezone.now()
         fields = {'updated_at': now}
         if not partial:
             fields['created_at'] = now
@@ -933,10 +933,13 @@ class QuestionViewSet(viewsets.ModelViewSet):
         if isinstance(request.data, list):
             if not request.data:
                 return Response([], status=status.HTTP_201_CREATED)
+            base_now = timezone.now()
             docs = []
-            for item in request.data:
+            for idx, item in enumerate(request.data):
                 doc = {'_id': ObjectId()}
-                doc.update(self._prepare_mongo_question_fields(item, partial=False))
+                # Increment by 1ms per item so MongoDB Date precision preserves exact upload order
+                item_now = base_now + timedelta(milliseconds=idx)
+                doc.update(self._prepare_mongo_question_fields(item, partial=False, now=item_now))
                 docs.append(doc)
             col.insert_many(docs)
             self._clear_global_caches()
