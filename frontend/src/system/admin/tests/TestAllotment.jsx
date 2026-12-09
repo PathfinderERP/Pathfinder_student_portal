@@ -20,6 +20,7 @@ const TestAllotment = ({ isOMR = false }) => {
     const [pageCount, setPageCount] = useState(1);
     const [isLoading, setIsLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
+    const [searchInput, setSearchInput] = useState('');
     const [debouncedSearchTerm, setDebouncedSearchTerm] = useState('');
     const [currentPage, setCurrentPage] = useState(1);
     const [itemsPerPage, setItemsPerPage] = useState(10);
@@ -28,10 +29,8 @@ const TestAllotment = ({ isOMR = false }) => {
     const latestRequestIdRef = useRef(0);
 
     useEffect(() => {
-        const timer = setTimeout(() => {
-            setDebouncedSearchTerm(searchTerm);
-        }, 350);
-        return () => clearTimeout(timer);
+        setSearchInput(searchTerm);
+        setDebouncedSearchTerm(searchTerm);
     }, [searchTerm]);
 
     // Multi-Select Filters State
@@ -752,18 +751,29 @@ const TestAllotment = ({ isOMR = false }) => {
                         <Search className="absolute left-3 top-1/2 -translate-y-1/2 opacity-40 z-10" size={15} />
                         <input
                             type="text"
-                            placeholder="Search name / code..."
-                            value={searchTerm}
-                            onChange={(e) => setSearchTerm(e.target.value)}
+                            placeholder="Search name / code... (Press Enter)"
+                            title="Type and press Enter to search"
+                            value={searchInput}
+                            onChange={(e) => setSearchInput(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    setSearchTerm(searchInput);
+                                }
+                            }}
                             className={`w-full pl-9 pr-8 py-2 rounded-[5px] border text-xs font-bold outline-none transition-all focus:ring-2 h-[38px] ${
                                 isDarkMode 
                                     ? 'bg-[#10141D] border-white/10 text-white focus:border-blue-500 focus:ring-blue-500/20 placeholder:text-slate-500' 
                                     : 'bg-white border-slate-200 text-slate-900 focus:border-blue-500 focus:ring-blue-500/10 placeholder:text-slate-400 shadow-sm'
                             }`}
                         />
-                        {searchTerm && (
+                        {searchInput && (
                             <button
-                                onClick={() => setSearchTerm('')}
+                                type="button"
+                                onClick={() => {
+                                    setSearchInput('');
+                                    setSearchTerm('');
+                                }}
                                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white"
                             >
                                 <X size={14} />

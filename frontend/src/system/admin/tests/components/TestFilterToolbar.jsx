@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import Select from 'react-select';
 import { Search, X, RotateCcw, SlidersHorizontal, Filter, Calendar, CalendarDays } from 'lucide-react';
 
@@ -41,6 +41,51 @@ export const TestFilterToolbar = ({
     headerSubtitle = "Refine tests by session, target exam, class, centres, or state",
     customActions = null,
 }) => {
+    const [inputValue, setInputValue] = useState(searchTerm || '');
+
+    useEffect(() => {
+        setInputValue(searchTerm || '');
+    }, [searchTerm]);
+
+    const handleSearchKeyDown = (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            setSearchTerm(inputValue);
+        }
+    };
+
+    const handleClearSearch = () => {
+        setInputValue('');
+        setSearchTerm('');
+    };
+
+    const renderSearchInput = (wrapperClassName) => (
+        <div className={wrapperClassName}>
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 opacity-40 z-10" size={15} />
+            <input
+                type="text"
+                placeholder="Search name / code... (Press Enter)"
+                title="Type and press Enter to search"
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                className={`w-full pl-9 pr-8 py-2 rounded-[5px] border text-xs font-bold outline-none transition-all focus:ring-2 h-[38px] ${
+                    isDarkMode 
+                        ? 'bg-[#10141D] border-white/10 text-white focus:border-blue-500 focus:ring-blue-500/20 placeholder:text-slate-500' 
+                        : 'bg-white border-slate-200 text-slate-900 focus:border-blue-500 focus:ring-blue-500/10 placeholder:text-slate-400 shadow-sm'
+                }`}
+            />
+            {inputValue && (
+                <button
+                    type="button"
+                    onClick={handleClearSearch}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white"
+                >
+                    <X size={14} />
+                </button>
+            )}
+        </div>
+    );
     const customSelectStyles = useMemo(() => ({
         control: (provided, state) => ({
             ...provided,
@@ -213,28 +258,7 @@ export const TestFilterToolbar = ({
             {hasDateFilterRow && (
                 <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 pt-4 border-t border-dashed border-slate-200 dark:border-white/10">
                     {/* Search Input */}
-                    <div className="relative flex-1 min-w-[200px] max-w-lg">
-                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 opacity-40 z-10" size={15} />
-                        <input
-                            type="text"
-                            placeholder="Search name / code..."
-                            value={searchTerm}
-                            onChange={(e) => setSearchTerm(e.target.value)}
-                            className={`w-full pl-9 pr-8 py-2 rounded-[5px] border text-xs font-bold outline-none transition-all focus:ring-2 h-[38px] ${
-                                isDarkMode 
-                                    ? 'bg-[#10141D] border-white/10 text-white focus:border-blue-500 focus:ring-blue-500/20 placeholder:text-slate-500' 
-                                    : 'bg-white border-slate-200 text-slate-900 focus:border-blue-500 focus:ring-blue-500/10 placeholder:text-slate-400 shadow-sm'
-                            }`}
-                        />
-                        {searchTerm && (
-                            <button
-                                onClick={() => setSearchTerm('')}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white"
-                            >
-                                <X size={14} />
-                            </button>
-                        )}
-                    </div>
+                    {renderSearchInput("relative flex-1 min-w-[200px] max-w-lg")}
 
                     {/* Date Range Filter Controls */}
                     <div className={`flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-[5px] border transition-all ${
@@ -348,30 +372,7 @@ export const TestFilterToolbar = ({
             {/* Filter Dropdowns Grid */}
             <div className={`grid ${gridColsClass} gap-3 ${hasDateFilterRow ? "pt-3" : "pt-4 border-t border-dashed border-slate-200 dark:border-white/10"}`}>
                 {/* Search Input (only when no date filter row) */}
-                {!hasDateFilterRow && (
-                    <div className="relative">
-                        <Search className="absolute left-3 top-1/2 -translate-y-1/2 opacity-40 z-10" size={15} />
-                        <input
-                            type="text"
-                            placeholder="Search name / code..."
-                            value={searchTerm}
-                            onChange={(e) => setSearchTerm(e.target.value)}
-                            className={`w-full pl-9 pr-8 py-2 rounded-[5px] border text-xs font-bold outline-none transition-all focus:ring-2 h-[38px] ${
-                                isDarkMode 
-                                    ? 'bg-[#10141D] border-white/10 text-white focus:border-blue-500 focus:ring-blue-500/20 placeholder:text-slate-500' 
-                                    : 'bg-white border-slate-200 text-slate-900 focus:border-blue-500 focus:ring-blue-500/10 placeholder:text-slate-400 shadow-sm'
-                            }`}
-                        />
-                        {searchTerm && (
-                            <button
-                                onClick={() => setSearchTerm('')}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white"
-                            >
-                                <X size={14} />
-                            </button>
-                        )}
-                    </div>
-                )}
+                {!hasDateFilterRow && renderSearchInput("relative")}
 
                 {/* Session Multi-Select */}
                 {setSelectedSessions && (
