@@ -1,14 +1,15 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { Award, TrendingUp, Search, Filter, Loader2, Target, BarChart3, RotateCw } from 'lucide-react';
 import { useAuth } from '../../../context/AuthContext';
 import axios from 'axios';
 import { getMyResults, getCachedResults } from '../../../services/resultsService';
-import ResultReport from './ResultReport';
-import ReviewMistakes from './ReviewMistakes';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
     AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer
 } from 'recharts';
+
+const ResultReport = lazy(() => import('./ResultReport'));
+const ReviewMistakes = lazy(() => import('./ReviewMistakes'));
 
 
 
@@ -241,6 +242,78 @@ const Results = ({ isDarkMode }) => {
     const [isLoading, setIsLoading] = useState(() => !getCachedResults());
     // Tracks whether we are doing a silent background refresh vs. a full reload
     const [isSilentRefreshing, setIsSilentRefreshing] = useState(false);
+    // Lazy-loaded all-tests list (only fetched when 'View All' tab is opened)
+    const [isLoadingAllTests, setIsLoadingAllTests] = useState(false);
+    const allTestsLoadedRef = useRef(false);
+    const allTestsCacheRef = useRef([]);
+    // Progressive row rendering for 'View All'
+    const [visibleCount, setVisibleCount] = useState(15);
+    const loadMoreRef = useRef(null);
+
+    const mergeResultsWithAllTests = React.useCallback((results, allTests) => {
+        const now = new Date();
+        const otherTests = (allTests || []).filter(t => {
+            const isTaken = results.some(r => r.code === t.code || (r.id === t.id && !r.isMissed));
+            return !isTaken;
+        }).map(t => {
+            const end = t.end_time ? new Date(t.end_time) : null;
+            const start = t.start_time ? new Date(t.start_time) : null;
+            const isPendingResult = t.submission?.is_finalized && !t.is_result_published;
+            const isExpired = end && now > end;
+            const isUpcoming = start && now < start;
+
+            return {
+                ...t,
+                isMissed: isExpired && !isPendingResult,
+                isPlanned: !isExpired && !isPendingResult,
+                isUpcoming: isUpcoming && !isPendingResult,
+                isPendingResult: isPendingResult,
+                date: t.end_time ? new Date(t.end_time).toLocaleDateString('en-IN', { day: 'numeric', month: 'numeric', year: 'numeric' }) : '—',
+                marks: 0,
+                total: 0,
+                rank: '--',
+                percentile: 0
+            };
+        });
+
+        return [...results, ...otherTests].sort((a, b) => {
+            const dateA = new Date(a.date || a.end_time || a.start_time);
+            const dateB = new Date(b.date || b.end_time || b.start_time);
+            return dateB - dateA;
+        });
+    }, []);
+
+    const fetchAllTestsLazy = React.useCallback(async (force = false, currentResults = null) => {
+        if (!token) return;
+        if (!force && allTestsLoadedRef.current) return;
+
+        setIsLoadingAllTests(true);
+        try {
+            const apiUrl = getApiUrl();
+            const testsRes = await axios.get(`${apiUrl}/api/tests/`, {
+                headers: { Authorization: `Bearer ${token}` }
+            });
+            const allTests = (testsRes.data || []).filter(t => {
+                const name = (t.exam_type_details?.name || '').toUpperCase().replace(/_/g, ' ');
+                return !name.includes('STUDY PLANNER');
+            });
+            allTestsCacheRef.current = allTests;
+            allTestsLoadedRef.current = true;
+
+            if (currentResults) {
+                setDetailedResults(mergeResultsWithAllTests(currentResults, allTests));
+            } else {
+                setDetailedResults(prev => {
+                    const baseResults = prev.filter(r => !r.isMissed && !r.isPlanned && !r.isUpcoming && !r.isPendingResult);
+                    return mergeResultsWithAllTests(baseResults, allTests);
+                });
+            }
+        } catch (err) {
+            console.error("Error lazy loading all tests", err);
+        } finally {
+            setIsLoadingAllTests(false);
+        }
+    }, [token, getApiUrl, mergeResultsWithAllTests]);
 
     const fetchResults = React.useCallback(async (isRefresh = false) => {
         if (!token) return;
@@ -258,62 +331,41 @@ const Results = ({ isDarkMode }) => {
                 setIsSilentRefreshing(true);
             }
 
-            const apiUrl = getApiUrl();
-            const [resultsRes, testsRes] = await Promise.all([
-                isRefresh === true ? getMyResults({ force: true }) : getMyResults(),
-                axios.get(`${apiUrl}/api/tests/`, { headers: { Authorization: `Bearer ${token}` } })
-            ]);
-
+            const resultsRes = await (isRefresh === true ? getMyResults({ force: true }) : getMyResults());
             const results = Array.isArray(resultsRes) ? resultsRes : (resultsRes.data || []);
-            const allTests = (testsRes.data || []).filter(t => {
-                const name = (t.exam_type_details?.name || '').toUpperCase().replace(/_/g, ' ');
-                return !name.includes('STUDY PLANNER');
-            });
-            const now = new Date();
 
-            // Identify all tests not taken yet
-            const otherTests = allTests.filter(t => {
-                const isTaken = results.some(r => r.code === t.code || (r.id === t.id && !r.isMissed));
-                return !isTaken;
-            }).map(t => {
-                const end = t.end_time ? new Date(t.end_time) : null;
-                const start = t.start_time ? new Date(t.start_time) : null;
-                const isPendingResult = t.submission?.is_finalized && !t.is_result_published;
-                const isExpired = end && now > end;
-                const isUpcoming = start && now < start;
-
-                return {
-                    ...t,
-                    isMissed: isExpired && !isPendingResult,
-                    isPlanned: !isExpired && !isPendingResult,
-                    isUpcoming: isUpcoming && !isPendingResult,
-                    isPendingResult: isPendingResult,
-                    date: t.end_time ? new Date(t.end_time).toLocaleDateString('en-IN', { day: 'numeric', month: 'numeric', year: 'numeric' }) : '—',
-                    marks: 0,
-                    total: 0,
-                    rank: '--',
-                    percentile: 0
-                };
-            });
-
-            const combined = [...results, ...otherTests].sort((a, b) => {
-                const dateA = new Date(a.date || a.end_time || a.start_time);
-                const dateB = new Date(b.date || b.end_time || b.start_time);
-                return dateB - dateA;
-            });
-
-            setDetailedResults(combined);
+            if (allTestsLoadedRef.current && !isRefresh) {
+                setDetailedResults(mergeResultsWithAllTests(results, allTestsCacheRef.current));
+            } else {
+                // Render completed results immediately without blocking on /api/tests/
+                setDetailedResults(mergeResultsWithAllTests(results, []));
+                if (activeTab === 'all' || isRefresh) {
+                    fetchAllTestsLazy(isRefresh === true, results);
+                }
+            }
         } catch (err) {
             console.error("Error fetching results", err);
         } finally {
             setIsLoading(false);
             setIsSilentRefreshing(false);
         }
-    }, [token, getApiUrl]);
+    }, [token, activeTab, mergeResultsWithAllTests, fetchAllTestsLazy]);
 
     useEffect(() => {
         fetchResults();
     }, [fetchResults]);
+
+    // Lazy-load /api/tests/ only when switching to 'View All' tab
+    useEffect(() => {
+        if (activeTab === 'all' && !allTestsLoadedRef.current) {
+            fetchAllTestsLazy(false);
+        }
+        setVisibleCount(15);
+    }, [activeTab, fetchAllTestsLazy]);
+
+    useEffect(() => {
+        setVisibleCount(15);
+    }, [searchTerm]);
 
     // Derived statistics - only from actual attempts
     const actualAttempts = useMemo(() =>
@@ -369,6 +421,29 @@ const Results = ({ isDarkMode }) => {
         return (detailedResults || []).filter(r => r.isMissed || (!r.isPlanned && !r.isUpcoming && !r.isPendingResult));
     }, [detailedResults]);
 
+    // Progressive intersection observer for 'View All' lazy row loading
+    useEffect(() => {
+        if (activeTab !== 'all') return;
+        const target = loadMoreRef.current;
+        if (!target) return;
+
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (entries[0]?.isIntersecting) {
+                    setVisibleCount(prev => prev + 15);
+                }
+            },
+            { rootMargin: '200px' }
+        );
+        observer.observe(target);
+        return () => observer.disconnect();
+    }, [activeTab, filteredDetailedResults.length, visibleCount]);
+
+    const displayedResults = useMemo(() => {
+        if (activeTab === 'recent') return filteredDetailedResults;
+        return filteredDetailedResults.slice(0, visibleCount);
+    }, [activeTab, filteredDetailedResults, visibleCount]);
+
     // If a report is selected, show the report view
     if (selectedReport) {
         return (
@@ -378,11 +453,18 @@ const Results = ({ isDarkMode }) => {
                     animate={{ opacity: 1, x: 0 }}
                     exit={{ opacity: 0, x: -20 }}
                 >
-                    <ResultReport
-                        test={selectedReport}
-                        isDarkMode={isDarkMode}
-                        onBack={() => setSelectedReport(null)}
-                    />
+                    <Suspense fallback={
+                        <div className="py-24 flex flex-col items-center justify-center gap-3 opacity-60">
+                            <Loader2 size={40} className="animate-spin text-blue-500" />
+                            <p className="text-[10px] font-black uppercase tracking-[0.2em]">Loading Report...</p>
+                        </div>
+                    }>
+                        <ResultReport
+                            test={selectedReport}
+                            isDarkMode={isDarkMode}
+                            onBack={() => setSelectedReport(null)}
+                        />
+                    </Suspense>
                 </motion.div>
             </AnimatePresence>
         );
@@ -397,11 +479,18 @@ const Results = ({ isDarkMode }) => {
                     animate={{ opacity: 1, x: 0 }}
                     exit={{ opacity: 0, x: -20 }}
                 >
-                    <ReviewMistakes
-                        test={selectedMistakesReport}
-                        isDarkMode={isDarkMode}
-                        onBack={() => setSelectedMistakesReport(null)}
-                    />
+                    <Suspense fallback={
+                        <div className="py-24 flex flex-col items-center justify-center gap-3 opacity-60">
+                            <Loader2 size={40} className="animate-spin text-blue-500" />
+                            <p className="text-[10px] font-black uppercase tracking-[0.2em]">Loading Review...</p>
+                        </div>
+                    }>
+                        <ReviewMistakes
+                            test={selectedMistakesReport}
+                            isDarkMode={isDarkMode}
+                            onBack={() => setSelectedMistakesReport(null)}
+                        />
+                    </Suspense>
                 </motion.div>
             </AnimatePresence>
         );
@@ -515,7 +604,7 @@ const Results = ({ isDarkMode }) => {
                                         </td>
                                     </tr>
                                 ) : (
-                                    filteredDetailedResults.map((res, index) => (
+                                    displayedResults.map((res, index) => (
                                         <tr key={res.id || res.code} className={`group transition-all ${isDarkMode ? 'hover:bg-white/[0.02]' : 'hover:bg-slate-50/50'} ${res.isMissed ? 'opacity-80' : ''}`}>
                                             <td className="py-5 px-6 text-center text-xs font-bold opacity-40">{index + 1}</td>
                                             <td className="py-5 px-6">
@@ -632,6 +721,16 @@ const Results = ({ isDarkMode }) => {
                                             </td>
                                         </tr>
                                     ))
+                                )}
+                                {activeTab === 'all' && (isLoadingAllTests || visibleCount < filteredDetailedResults.length) && (
+                                    <tr ref={loadMoreRef}>
+                                        <td colSpan="7" className="py-6 text-center">
+                                            <div className="flex items-center justify-center gap-2 text-[10px] font-black uppercase tracking-[0.2em] text-slate-400">
+                                                <Loader2 size={16} className="animate-spin text-blue-500" />
+                                                <span>{isLoadingAllTests ? 'Loading more tests...' : `Showing ${displayedResults.length} of ${filteredDetailedResults.length} — scroll for more`}</span>
+                                            </div>
+                                        </td>
+                                    </tr>
                                 )}
                             </tbody>
                         </table>

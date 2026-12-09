@@ -19,6 +19,68 @@ def clean_html(text):
     return re.sub('<[^<]+?>', '', str(text)).strip().lower()
 
 
+def _score_multi_choice(received_answer, options, correct_marks, negative_marks, partial_mark_rule=None):
+    """Score a MULTI_CHOICE response using the section's partial_mark_rule (if any).
+    Returns (earned, neg).
+    """
+    keys = ['a', 'b', 'c', 'd', 'e', 'f']
+    raw_selected = received_answer if isinstance(received_answer, list) else [received_answer]
+    normalized_selected = set()
+    for item in raw_selected:
+        item_str = str(item).strip().lower()
+        for oi, opt in enumerate(options or []):
+            opt_id = str(opt.get('id', ''))
+            opt_content = clean_html(opt.get('content') or opt.get('text', ''))
+            opt_label = keys[oi] if oi < len(keys) else None
+            if item_str == opt_id.lower() or (opt_content and item_str == opt_content) or (opt_label and item_str == opt_label) or item_str == str(oi + 1):
+                normalized_selected.add(opt_id)
+                break
+
+    correct_set = {str(opt['id']) for opt in (options or []) if opt.get('isCorrect')}
+    rule = partial_mark_rule
+    earned = 0.0
+    neg = 0.0
+
+    if rule and rule.logic_type == 'JEE_ADVANCED':
+        if not normalized_selected.issubset(correct_set):
+            neg = float(rule.base_negative_marks)
+        elif normalized_selected == correct_set:
+            earned = float(rule.base_correct_marks)
+        else:
+            num_correct_selected = len(normalized_selected)
+            if num_correct_selected >= 3:
+                earned = 3.0
+            elif num_correct_selected == 2:
+                earned = 2.0
+            elif num_correct_selected == 1:
+                earned = 1.0
+            else:
+                earned = float(num_correct_selected)
+    elif rule and rule.logic_type in ['WBJEE', 'CUSTOM_FRACTIONAL']:
+        if not normalized_selected.issubset(correct_set):
+            neg = float(rule.base_negative_marks) if rule.logic_type == 'CUSTOM_FRACTIONAL' else 0.0
+        elif normalized_selected == correct_set:
+            earned = float(rule.base_correct_marks)
+        else:
+            fraction = len(normalized_selected) / len(correct_set) if correct_set else 0
+            earned = round(float(rule.base_correct_marks) * fraction, 2)
+    elif rule and rule.logic_type == 'STANDARD':
+        if normalized_selected == correct_set:
+            earned = float(rule.base_correct_marks)
+        else:
+            neg = float(rule.base_negative_marks)
+    else:
+        if normalized_selected == correct_set:
+            earned = float(correct_marks)
+        elif normalized_selected & correct_set:
+            fraction = len(normalized_selected & correct_set) / len(correct_set) if correct_set else 0
+            earned = round(float(correct_marks) * fraction, 2)
+        else:
+            neg = float(negative_marks)
+
+    return earned, neg
+
+
 def invalidate_my_results_cache():
     from django.core.cache import cache
     try:
@@ -3201,10 +3263,12 @@ class TestViewSet(viewsets.ModelViewSet):
                 responses = raw_res if isinstance(raw_res, dict) else {}
 
                 total_score = 0.0
+                sec_stats_list = []
 
                 for sec in sections:
                     sec_earned = 0.0
                     sec_neg = 0.0
+                    sec_total = 0.0
                     seen = set()
                     sec_questions = section_questions_map.get(sec.pk, [])
 
@@ -3216,6 +3280,7 @@ class TestViewSet(viewsets.ModelViewSet):
                         qi = q_map.get(qid, {})
                         c_marks = qi.get('correct', 0)
                         n_marks = qi.get('negative', 0)
+                        sec_total += c_marks
 
                         res_obj = responses.get(qid)
                         if res_obj is None:
@@ -3249,52 +3314,13 @@ class TestViewSet(viewsets.ModelViewSet):
                             if is_correct: earned = c_marks
                             else: neg = n_marks
                         elif q_type == 'MULTI_CHOICE':
-                            raw_selected = ans if isinstance(ans, list) else [ans]
-                            normalized_selected = set()
-                            for item in raw_selected:
-                                item_str = str(item).strip().lower()
-                                for oi, opt in enumerate(qi.get('options', [])):
-                                    opt_id = str(opt.get('id', ''))
-                                    opt_content = clean_html(opt.get('content') or opt.get('text', ''))
-                                    opt_label = keys[oi] if oi < len(keys) else None
-                                    if item_str == opt_id or item_str == opt_content or (opt_label and item_str == opt_label):
-                                        normalized_selected.add(opt_id)
-                                        break
-                            correct_set = set(qi.get('correct_options', []))
-                            rule = qi.get('partial_mark_rule')
-                            if rule and rule.logic_type == 'JEE_ADVANCED':
-                                if not normalized_selected.issubset(correct_set):
-                                    neg = rule.base_negative_marks
-                                elif normalized_selected == correct_set:
-                                    earned = rule.base_correct_marks
-                                else:
-                                    num_correct_selected = len(normalized_selected)
-                                    if num_correct_selected >= 3: earned = 3.0
-                                    elif num_correct_selected == 2: earned = 2.0
-                                    elif num_correct_selected == 1: earned = 1.0
-                                    else: earned = float(num_correct_selected)
-                            elif rule and rule.logic_type in ['WBJEE', 'CUSTOM_FRACTIONAL']:
-                                if not normalized_selected.issubset(correct_set):
-                                    if rule.logic_type == 'CUSTOM_FRACTIONAL':
-                                        neg = rule.base_negative_marks
-                                    else:
-                                        neg = 0.0
-                                elif normalized_selected == correct_set:
-                                    earned = rule.base_correct_marks
-                                else:
-                                    fraction = len(normalized_selected) / len(correct_set) if correct_set else 0
-                                    earned = round(rule.base_correct_marks * fraction, 2)
-                            elif rule and rule.logic_type == 'STANDARD':
-                                if normalized_selected == correct_set:
-                                    earned = rule.base_correct_marks
-                                else:
-                                    neg = rule.base_negative_marks
-                            else:
-                                if normalized_selected == correct_set: earned = c_marks
-                                elif normalized_selected & correct_set:
-                                    fraction = len(normalized_selected & correct_set) / len(correct_set) if correct_set else 0
-                                    earned = round(c_marks * fraction, 2)
-                                else: neg = n_marks
+                            earned, neg = _score_multi_choice(
+                                ans,
+                                qi.get('options', []),
+                                c_marks,
+                                n_marks,
+                                qi.get('partial_mark_rule'),
+                            )
                         elif q_type in ('NUMERICAL', 'INTEGER_TYPE'):
                             try:
                                 val = float(ans)
@@ -3306,13 +3332,20 @@ class TestViewSet(viewsets.ModelViewSet):
                         sec_earned += earned
                         sec_neg += neg
 
-                    total_score += (sec_earned - sec_neg)
+                    sec_net = sec_earned - sec_neg
+                    total_score += sec_net
+                    sec_stats_list.append({
+                        'name': sec.name,
+                        'marks': round(sec_net, 2),
+                        'total': round(sec_total, 2),
+                    })
 
-                # Persist updated score + grace info to MongoDB
+                # Persist updated score + section_stats + grace info to MongoDB
                 db['tests_testsubmission'].update_one(
                     {'_id': sub['_id']},
                     {'$set': {
                         'score': round(total_score, 2),
+                        'section_stats': sec_stats_list,
                         'grace_applied_questions': wrong_question_ids,
                         'result_generated_at': timezone.now()
                     }}
@@ -3341,10 +3374,10 @@ class TestViewSet(viewsets.ModelViewSet):
                     cache.delete(f"student_perf_{test.pk}_{enrollment}")
                     cache.delete(f"student_perf_{test.pk}_{enrollment.upper()}")
                     cache.delete(f"student_perf_{test.pk}_{enrollment.lower()}")
-                # Also bust my_results cache for this student
-                cache.delete(f"my_results_{s['pk']}")
                 # Bust SWOT cache
                 cache.delete(f"swot_data_{s['pk']}")
+            # Bump my_results_version so all my_results_{user_id}_v{version} caches are invalidated
+            invalidate_my_results_cache()
 
             print(f"[generate_result] Cache invalidated for {len(all_student_ids)} students on test {test.pk}")
         except Exception as _ce:
@@ -4457,7 +4490,7 @@ class TestViewSet(viewsets.ModelViewSet):
         # Resolve all questions in this test's structural sections to correctly map marks
         # Build section_map for section_stats precomputation at the same time
         questions_map = {}
-        sections_ordered = list(test.sections.prefetch_related('questions').all())
+        sections_ordered = list(test.sections.select_related('partial_mark_rule').prefetch_related('questions').all())
         # Track per-section score accumulators for precomputed section_stats
         section_score_map = {}  # section_name -> {'score': float, 'total': float}
         for section in sections_ordered:
@@ -4468,6 +4501,7 @@ class TestViewSet(viewsets.ModelViewSet):
                     'question': q,
                     'correct_marks': float(section.correct_marks or 0),
                     'negative_marks': float(section.negative_marks or 0),
+                    'partial_mark_rule': section.partial_mark_rule,
                     'section_name': section.name,
                 }
             section_score_map[section.name] = {'score': 0.0, 'total': sec_total}
@@ -4484,24 +4518,31 @@ class TestViewSet(viewsets.ModelViewSet):
                 continue
             
             # SCORING LOGIC
+            sec_name = q_info['section_name']
+            if q_obj.question_type == 'MULTI_CHOICE':
+                earned, neg = _score_multi_choice(
+                    received_answer,
+                    q_obj.question_options or [],
+                    q_info['correct_marks'],
+                    q_info['negative_marks'],
+                    q_info.get('partial_mark_rule'),
+                )
+                delta = earned - neg
+                total_score += delta
+                section_score_map[sec_name]['score'] += delta
+                continue
+
             is_correct = False
             
-            if q_obj.question_type in ['SINGLE_CHOICE', 'MULTI_CHOICE']:
-                if q_obj.question_type == 'SINGLE_CHOICE':
-                    ans_str = str(received_answer).strip().lower()
-                    keys = ['a', 'b', 'c', 'd', 'e', 'f']
-                    for oi, opt in enumerate(q_obj.question_options or []):
-                        opt_id = str(opt.get('id', ''))
-                        opt_label = keys[oi] if oi < len(keys) else None
-                        if ans_str == opt_id or (opt_label and ans_str == opt_label):
-                            if opt.get('isCorrect'): is_correct = True
-                            break
-                    if not is_correct:
-                        pass
-                else:
-                    # Multi choice (simplified)
-                    correct_options = [str(opt['id']) for opt in (q_obj.question_options or []) if opt.get('isCorrect')]
-                    is_correct = set(map(str, received_answer or [])) == set(correct_options)
+            if q_obj.question_type == 'SINGLE_CHOICE':
+                ans_str = str(received_answer).strip().lower()
+                keys = ['a', 'b', 'c', 'd', 'e', 'f']
+                for oi, opt in enumerate(q_obj.question_options or []):
+                    opt_id = str(opt.get('id', ''))
+                    opt_label = keys[oi] if oi < len(keys) else None
+                    if ans_str == opt_id or (opt_label and ans_str == opt_label):
+                        if opt.get('isCorrect'): is_correct = True
+                        break
             
             elif q_obj.question_type in ['NUMERICAL', 'INTEGER_TYPE']:
                 try:
@@ -4510,7 +4551,6 @@ class TestViewSet(viewsets.ModelViewSet):
                 except (TypeError, ValueError):
                     is_correct = False
             
-            sec_name = q_info['section_name']
             if is_correct:
                 total_score += q_info['correct_marks']
                 section_score_map[sec_name]['score'] += q_info['correct_marks']
@@ -4840,7 +4880,8 @@ class TestViewSet(viewsets.ModelViewSet):
         for sub in all_subs:
             tid = str(sub.get('test_id'))
             sid = str(sub.get('student_id'))
-            score = float(sub.get('score', 0))
+            raw_score = sub.get('score')
+            score = float(raw_score) if raw_score is not None else 0.0
             ts = int(sub.get('time_spent', 0))
             test_scores[tid].append(score)
             test_score_tuples[tid].append({'sid': sid, 'score': score, 'time_spent': ts})
