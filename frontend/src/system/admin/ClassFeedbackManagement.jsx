@@ -4,7 +4,8 @@ import axios from 'axios';
 import { motion } from 'framer-motion';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
-import { Search, Filter, Star, Clock, AlertCircle, MessageSquare, X, ChevronRight } from 'lucide-react';
+import { Search, Filter, Star, Clock, AlertCircle, MessageSquare, X, ChevronRight, Download } from 'lucide-react';
+import * as XLSX from 'xlsx';
 
 const FEEDBACK_QUESTIONS = [
     "Explains concepts clearly and uses real-world examples to improve understanding.",
@@ -134,6 +135,73 @@ const ClassFeedbackManagement = () => {
         return ['All', ...new Set(selectedFeedback.feedbacks.map(fb => fb.student_exam_tag).filter(Boolean))];
     }, [selectedFeedback]);
 
+    const formatFeedbackRow = (fb, group) => {
+        const row = {
+            'Teacher Name': group.teacher_name || 'N/A',
+            'Subject': group.subject || 'N/A',
+            'Class Date': group.date_of_class ? new Date(group.date_of_class).toLocaleDateString('en-IN') : 'N/A',
+            'Student Name': fb.student_name || fb.student_username || 'N/A',
+            'Student Username': fb.student_username || 'N/A',
+            'Batch': fb.student_batch || 'N/A',
+            'Center': fb.student_center || 'N/A',
+            'Exam Tag': fb.student_exam_tag || 'N/A',
+            'Average Rating': Number((fb.average_score || 0).toFixed(2)),
+        };
+        FEEDBACK_QUESTIONS.forEach((q, idx) => {
+            row[`Q${idx + 1}: ${q}`] = (fb.responses && fb.responses[idx]) || '-';
+        });
+        return row;
+    };
+
+    const handleExportGroups = () => {
+        if (filteredGroups.length === 0) return;
+
+        const summaryRows = filteredGroups.map(g => ({
+            'Teacher Name': g.teacher_name || 'N/A',
+            'Subject': g.subject || 'N/A',
+            'Class Date': g.date_of_class ? new Date(g.date_of_class).toLocaleDateString('en-IN') : 'Unknown Date',
+            'Average Rating': Number((g.average_score || 0).toFixed(2)),
+            'Total Responses': g.feedbacks.length,
+        }));
+
+        const detailRows = [];
+        filteredGroups.forEach(g => {
+            g.feedbacks.forEach(fb => {
+                detailRows.push(formatFeedbackRow(fb, g));
+            });
+        });
+
+        const wb = XLSX.utils.book_new();
+        const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+        wsSummary['!cols'] = Object.keys(summaryRows[0] || {}).map(k => ({ wch: Math.max(k.length + 4, 16) }));
+        XLSX.utils.book_append_sheet(wb, wsSummary, 'Session Summary');
+
+        if (detailRows.length > 0) {
+            const wsDetails = XLSX.utils.json_to_sheet(detailRows);
+            wsDetails['!cols'] = Object.keys(detailRows[0] || {}).map(k => ({ wch: Math.min(40, Math.max(k.length + 2, 14)) }));
+            XLSX.utils.book_append_sheet(wb, wsDetails, 'Student Responses');
+        }
+
+        const dateStr = new Date().toISOString().split('T')[0];
+        XLSX.writeFile(wb, `Class_Feedback_${dateStr}.xlsx`);
+    };
+
+    const handleExportSessionDetails = () => {
+        if (!selectedFeedback || filteredStudentFeedbacks.length === 0) return;
+
+        const rows = filteredStudentFeedbacks.map(fb => formatFeedbackRow(fb, selectedFeedback));
+        const ws = XLSX.utils.json_to_sheet(rows);
+        ws['!cols'] = Object.keys(rows[0] || {}).map(k => ({ wch: Math.min(40, Math.max(k.length + 2, 14)) }));
+
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Student Feedback');
+
+        const safeTeacher = (selectedFeedback.teacher_name || 'Teacher').replace(/[^a-zA-Z0-9]/g, '_');
+        const safeSubject = (selectedFeedback.subject || 'Subject').replace(/[^a-zA-Z0-9]/g, '_');
+        const dateStr = new Date().toISOString().split('T')[0];
+        XLSX.writeFile(wb, `${safeTeacher}_${safeSubject}_Feedback_${dateStr}.xlsx`);
+    };
+
     if (loading) return (
         <div className="flex flex-col items-center justify-center py-20">
             <div className={`w-12 h-12 border-4 rounded-full animate-spin mb-4 ${isDarkMode ? 'border-indigo-500/20 border-t-indigo-500' : 'border-indigo-200 border-t-indigo-600'}`}></div>
@@ -150,6 +218,19 @@ const ClassFeedbackManagement = () => {
                     <h1 className={`text-2xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Class Feedback</h1>
                     <p className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>Monitor and analyze student feedback on classes.</p>
                 </div>
+                <button
+                    onClick={handleExportGroups}
+                    disabled={filteredGroups.length === 0}
+                    title={filteredGroups.length === 0 ? 'No feedback sessions to export' : `Export ${filteredGroups.length} filtered session(s) to Excel`}
+                    className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed ${
+                        isDarkMode
+                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                            : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    }`}
+                >
+                    <Download size={15} />
+                    <span>Export ({filteredGroups.length})</span>
+                </button>
             </div>
 
             {error && (
@@ -267,7 +348,7 @@ const ClassFeedbackManagement = () => {
                     </button>
                     
                     <div className={`w-full overflow-hidden flex flex-col rounded-2xl shadow-xl ${isDarkMode ? 'bg-[#1e293b] border border-gray-700' : 'bg-white border border-gray-200'}`}>
-                        <div className={`p-6 border-b flex justify-between items-start ${isDarkMode ? 'border-gray-800' : 'border-gray-100'}`}>
+                        <div className={`p-6 border-b flex flex-wrap justify-between items-start gap-4 ${isDarkMode ? 'border-gray-800' : 'border-gray-100'}`}>
                             <div>
                                 <div className="flex items-center gap-3 mb-1">
                                     <h2 className={`text-2xl font-black ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{selectedFeedback.teacher_name}</h2>
@@ -280,6 +361,19 @@ const ClassFeedbackManagement = () => {
                                     {selectedFeedback.subject}
                                 </p>
                             </div>
+                            <button
+                                onClick={handleExportSessionDetails}
+                                disabled={filteredStudentFeedbacks.length === 0}
+                                title={filteredStudentFeedbacks.length === 0 ? 'No responses to export' : `Export ${filteredStudentFeedbacks.length} response(s) to Excel`}
+                                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold uppercase tracking-wider transition-all active:scale-95 shadow-sm disabled:opacity-40 disabled:cursor-not-allowed ${
+                                    isDarkMode
+                                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                        : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                }`}
+                            >
+                                <Download size={15} />
+                                <span>Export ({filteredStudentFeedbacks.length})</span>
+                            </button>
                         </div>
 
                         <div className={`p-6 border-b grid grid-cols-1 md:grid-cols-4 gap-4 ${isDarkMode ? 'border-gray-800 bg-[#10141D]/50' : 'border-gray-100 bg-gray-50'}`}>

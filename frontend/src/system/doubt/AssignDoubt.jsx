@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
-import { Search, Eye, UserPlus, Filter, AlertCircle, RefreshCw, ChevronLeft, ChevronRight, ChevronFirst, ChevronLast, X, RotateCcw, CheckSquare, Square, Users, LayoutGrid } from 'lucide-react';
+import { Search, Eye, UserPlus, Filter, AlertCircle, RefreshCw, ChevronLeft, ChevronRight, ChevronFirst, ChevronLast, X, RotateCcw, CheckSquare, Square, Users, LayoutGrid, Download } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { useTheme } from '../../context/ThemeContext';
 import { useAuth } from '../../context/AuthContext';
 import Select from 'react-select';
@@ -402,6 +403,66 @@ const AssignDoubt = () => {
 
     const totalPages = Math.ceil(filteredDoubts.length / itemsPerPage);
 
+    const handleExportDoubts = () => {
+        if (filteredDoubts.length === 0) return;
+
+        const now = new Date();
+        const rows = filteredDoubts.map(d => {
+            const base = {
+                'Doubt No.': d.id,
+                'Student Name': d.student || 'N/A',
+                'Student ID': d.studentId || 'N/A',
+                'Admission / Enroll No.': d.admissionNumber || 'N/A',
+                'Email': d.studentEmail || 'N/A',
+                'Class': d.studentClass || 'N/A',
+                'Centre': d.centreName || 'N/A',
+                'Exam Tag': d.examTag || 'N/A',
+                'Subject': d.subject || 'N/A',
+                'Chapter': d.chapter || '-',
+                'Topic': d.topic || '-',
+                'Title': d.title || '-',
+                'Description': d.description || '-',
+                'Created Date': d.date || 'N/A',
+                'Status': d.status || activeTab,
+            };
+
+            if (activeTab === 'Assign') {
+                base['Teacher Name'] = d.teacherName || '-';
+                base['Assign Date'] = d.assignDate || '-';
+                base['Time Pending'] = d.rawAssignDate ? formatDuration(d.rawAssignDate, now) : '-';
+            } else if (activeTab === 'Solve') {
+                base['Teacher Name'] = d.teacherName || '-';
+                base['Assign Date'] = d.assignDate || '-';
+                base['Solved Date'] = d.solvedDate || '-';
+                base['Time Taken'] = formatDuration(d.rawAssignDate, d.rawSolvedDate);
+                base['Teacher Reply'] = d.teacherReply || '-';
+            } else if (activeTab === 'Rejected') {
+                base['Rejected By'] = d.teacherName || 'Admin';
+            }
+
+            return base;
+        });
+
+        const ws = XLSX.utils.json_to_sheet(rows);
+        const colWidths = Object.keys(rows[0] || {}).map(k => ({
+            wch: Math.min(45, Math.max(k.length + 2, 14))
+        }));
+        ws['!cols'] = colWidths;
+
+        const wb = XLSX.utils.book_new();
+        const tabLabels = {
+            Unassigned: 'Unassigned_Doubts',
+            Assign: 'Assigned_Doubts',
+            Solve: 'Solved_Doubts',
+            Rejected: 'Rejected_Doubts',
+        };
+        const sheetTitle = tabLabels[activeTab] || 'Doubts';
+        XLSX.utils.book_append_sheet(wb, ws, sheetTitle);
+
+        const dateStr = now.toISOString().split('T')[0];
+        XLSX.writeFile(wb, `${sheetTitle}_${dateStr}.xlsx`);
+    };
+
     const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
     const [selectedDoubtForAssignment, setSelectedDoubtForAssignment] = useState(null);
     const [selectedTeacher, setSelectedTeacher] = useState('');
@@ -603,6 +664,22 @@ const AssignDoubt = () => {
                             <p className={`text-sm font-medium ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
                                 Manage and assign student doubts to faculty.
                             </p>
+                        </div>
+
+                        <div className="flex items-center gap-3">
+                            <button
+                                onClick={handleExportDoubts}
+                                disabled={loading || filteredDoubts.length === 0}
+                                title={filteredDoubts.length === 0 ? 'No doubts to export' : `Export ${filteredDoubts.length} filtered doubt(s) to Excel`}
+                                className={`px-5 py-2.5 rounded-[5px] text-[11px] font-black uppercase tracking-widest transition-all flex items-center gap-2 shadow-lg active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
+                                    isDarkMode
+                                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/20'
+                                        : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-600/20'
+                                }`}
+                            >
+                                <Download size={15} strokeWidth={2.5} />
+                                <span>Export ({filteredDoubts.length})</span>
+                            </button>
                         </div>
                     </div>
 
