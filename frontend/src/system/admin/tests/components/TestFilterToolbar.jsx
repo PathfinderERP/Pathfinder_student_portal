@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useEffect } from 'react';
+import React, { useMemo, useState, useEffect, useRef } from 'react';
 import Select from 'react-select';
 import { Search, X, RotateCcw, SlidersHorizontal, Filter, Calendar, CalendarDays } from 'lucide-react';
 
@@ -42,15 +42,29 @@ export const TestFilterToolbar = ({
     customActions = null,
 }) => {
     const [inputValue, setInputValue] = useState(searchTerm || '');
+    const searchInputRef = useRef(null);
 
     useEffect(() => {
         setInputValue(searchTerm || '');
     }, [searchTerm]);
 
+    const handleSearchChange = (e) => {
+        setInputValue(e.target.value);
+    };
+
+    const handleSearchSubmit = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setSearchTerm(inputValue);
+        searchInputRef.current?.blur();
+    };
+
     const handleSearchKeyDown = (e) => {
-        if (e.key === 'Enter') {
+        if (e.key === 'Enter' || e.keyCode === 13 || e.which === 13) {
             e.preventDefault();
+            e.stopPropagation();
             setSearchTerm(inputValue);
+            searchInputRef.current?.blur();
         }
     };
 
@@ -60,16 +74,26 @@ export const TestFilterToolbar = ({
     };
 
     const renderSearchInput = (wrapperClassName) => (
-        <div className={wrapperClassName}>
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 opacity-40 z-10" size={15} />
+        <form onSubmit={handleSearchSubmit} className={wrapperClassName} noValidate>
+            <button
+                type="submit"
+                aria-label="Search tests"
+                className="absolute left-3 top-1/2 -translate-y-1/2 opacity-40 hover:opacity-80 z-10 cursor-pointer"
+            >
+                <Search size={15} />
+            </button>
             <input
-                type="text"
+                ref={searchInputRef}
+                type="search"
+                enterKeyHint="search"
+                inputMode="search"
+                autoComplete="off"
                 placeholder="Search name / code... (Press Enter)"
-                title="Type and press Enter to search"
+                title="Type and press Enter / Search to find tests"
                 value={inputValue}
-                onChange={(e) => setInputValue(e.target.value)}
+                onChange={handleSearchChange}
                 onKeyDown={handleSearchKeyDown}
-                className={`w-full pl-9 pr-8 py-2 rounded-[5px] border text-xs font-bold outline-none transition-all focus:ring-2 h-[38px] ${
+                className={`w-full pl-9 pr-8 py-2 rounded-[5px] border text-xs font-bold outline-none transition-all focus:ring-2 h-[38px] [&::-webkit-search-cancel-button]:appearance-none ${
                     isDarkMode 
                         ? 'bg-[#10141D] border-white/10 text-white focus:border-blue-500 focus:ring-blue-500/20 placeholder:text-slate-500' 
                         : 'bg-white border-slate-200 text-slate-900 focus:border-blue-500 focus:ring-blue-500/10 placeholder:text-slate-400 shadow-sm'
@@ -79,12 +103,13 @@ export const TestFilterToolbar = ({
                 <button
                     type="button"
                     onClick={handleClearSearch}
+                    aria-label="Clear search"
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-white"
                 >
                     <X size={14} />
                 </button>
             )}
-        </div>
+        </form>
     );
     const customSelectStyles = useMemo(() => ({
         control: (provided, state) => ({

@@ -1188,16 +1188,26 @@ const TestResponses = ({ isOMR = false }) => {
                                     </div>
                                 </div>
                                 <div className="flex items-center gap-3">
-                                    <div className="relative">
+                                    <form
+                                        onSubmit={(e) => {
+                                            e.preventDefault();
+                                            setDebouncedStudentSearch(studentSearch.trim());
+                                            e.currentTarget.querySelector('input')?.blur();
+                                        }}
+                                        className="relative"
+                                        noValidate
+                                    >
                                         <Search className="absolute left-3 top-1/2 -translate-y-1/2 opacity-40" size={15} />
                                         <input
-                                            type="text"
+                                            type="search"
+                                            enterKeyHint="search"
+                                            inputMode="search"
                                             placeholder="Search name / email / enroll..."
                                             value={studentSearch}
                                             onChange={e => setStudentSearch(e.target.value)}
-                                            className={`pl-9 pr-4 py-2 rounded-[5px] border text-xs font-bold outline-none w-64 ${isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-slate-50 border-slate-200'}`}
+                                            className={`pl-9 pr-4 py-2 rounded-[5px] border text-xs font-bold outline-none w-64 [&::-webkit-search-cancel-button]:appearance-none ${isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-slate-50 border-slate-200'}`}
                                         />
-                                    </div>
+                                    </form>
                                     <button
                                         onClick={() => handleViewSubmissions(selectedCentre, true)}
                                         className={`p-2.5 rounded-[5px] border transition-all ${isDarkMode ? 'bg-white/5 border-white/10 text-blue-400' : 'bg-white border-slate-200 text-blue-500'}`}

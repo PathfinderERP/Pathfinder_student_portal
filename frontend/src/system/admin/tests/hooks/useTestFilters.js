@@ -15,15 +15,8 @@ export const useTestFilters = ({
     const [selectedSessions, setSelectedSessions] = useState([]);
 
     useEffect(() => {
-        if (!serverPaginated) {
-            setDebouncedSearchTerm(searchTerm);
-            return;
-        }
-        const t = setTimeout(() => {
-            setDebouncedSearchTerm(searchTerm);
-        }, 350);
-        return () => clearTimeout(t);
-    }, [searchTerm, serverPaginated]);
+        setDebouncedSearchTerm(searchTerm);
+    }, [searchTerm]);
     const [selectedTargetExams, setSelectedTargetExams] = useState([]);
     const [selectedClassLevels, setSelectedClassLevels] = useState([]);
     const [selectedCentres, setSelectedCentres] = useState([]);
