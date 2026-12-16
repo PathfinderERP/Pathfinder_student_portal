@@ -630,7 +630,7 @@ const TestResponses = ({ isOMR = false }) => {
                         { headers: { Authorization: `Bearer ${token}` } }
                     );
                     toast.success(res.data.message || 'Session reset successfully.');
-                    handleViewSubmissions(selectedCentre);
+                    handleViewSubmissions(selectedCentre, true);
                 } catch (err) {
                     console.error('Error resetting:', err);
                     toast.error('Failed to reset session');
@@ -657,7 +657,7 @@ const TestResponses = ({ isOMR = false }) => {
                         { headers: { Authorization: `Bearer ${token}` } }
                     );
                     toast.success(res.data.message || 'Session unlocked successfully.');
-                    handleViewSubmissions(selectedCentre);
+                    handleViewSubmissions(selectedCentre, true);
                 } catch (err) {
                     console.error('Error unlocking:', err);
                     toast.error('Failed to unlock session');
