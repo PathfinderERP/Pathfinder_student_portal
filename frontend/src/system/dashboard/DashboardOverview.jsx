@@ -167,7 +167,7 @@ const DashboardOverview = ({
                         
                         <h2 className="text-3xl md:text-4xl font-black tracking-tight">
                             {isSuperAdmin ? (
-                                <>CENTRAL <span className="text-orange-500 tracking-wider">COMMAND_</span></>
+                                <>CENTRAL <span className="text-orange-500 tracking-wider">COMMAND</span></>
                             ) : (
                                 <>BRANCH <span className="text-orange-500 tracking-wider">OPERATIONS_</span></>
                             )}
