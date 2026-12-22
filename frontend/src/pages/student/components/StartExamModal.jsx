@@ -17,10 +17,14 @@ const StartExamModal = ({ isOpen, onClose, onConfirm, test, isDarkMode }) => {
         }
     };
 
-    // Auto-focus the hidden input
+    // Reset state and auto-focus the hidden input when modal opens
     useEffect(() => {
-        if (isOpen && inputRef.current) {
-            inputRef.current.focus();
+        if (isOpen) {
+            setCode('');
+            setError('');
+            if (inputRef.current) {
+                inputRef.current.focus();
+            }
         }
     }, [isOpen]);
 
