@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { useAuth } from '../../context/AuthContext';
-import { CheckCircle2, XCircle, Clock, Calendar, User, BookOpen, MapPin, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Search } from 'lucide-react';
+import { CheckCircle2, XCircle, Clock, Calendar, User, BookOpen, MapPin, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Search, Download, X, Layers, List } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import MultiSelectDropdown from '../../components/common/MultiSelectDropdown';
 
 const safeStr = (val) => {
@@ -11,13 +12,15 @@ const safeStr = (val) => {
     return String(val);
 };
 
-const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
+const StudentAttendanceTab = ({ admissionNumber, studentName = '', initialStartDate = '', initialEndDate = '', isDarkMode }) => {
     const { token, getApiUrl } = useAuth();
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [attendanceData, setAttendanceData] = useState([]);
     const [summary, setSummary] = useState({});
     const [expandedRow, setExpandedRow] = useState(null);
+    const [viewMode, setViewMode] = useState('daywise'); // 'daywise' | 'all'
+    const [expandedDay, setExpandedDay] = useState(null);
 
     // Pagination
     const [currentPage, setCurrentPage] = useState(1);
@@ -26,11 +29,17 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
     // Filters
     const [searchTopic, setSearchTopic] = useState('');
     const [chapterFilter, setChapterFilter] = useState([]);
-    const [dateFilter, setDateFilter] = useState('');
+    const [startDate, setStartDate] = useState(initialStartDate);
+    const [endDate, setEndDate] = useState(initialEndDate);
     const [teacherFilter, setTeacherFilter] = useState([]);
     const [subjectFilter, setSubjectFilter] = useState([]);
     const [topicFilter, setTopicFilter] = useState([]);
     const [statusFilter, setStatusFilter] = useState(['Present', 'Absent']);
+
+    useEffect(() => {
+        setStartDate(initialStartDate || '');
+        setEndDate(initialEndDate || '');
+    }, [initialStartDate, initialEndDate]);
 
     useEffect(() => {
         const fetchAttendance = async () => {
@@ -69,12 +78,12 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
         return attendanceData.filter(record => {
             if (chapterFilter.length > 0 && !chapterFilter.includes(safeStr(record.chapterName))) return false;
             
-            if (dateFilter) {
+            if (startDate || endDate) {
                 try {
                     const recordDate = new Date(record.date).toISOString().split('T')[0];
-                    if (recordDate !== dateFilter) return false;
+                    if (startDate && recordDate < startDate) return false;
+                    if (endDate && recordDate > endDate) return false;
                 } catch(e) {
-                    // Ignore parsing errors and default to skipping this record if date doesn't match
                     return false;
                 }
             }
@@ -96,7 +105,79 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
             }
             return true;
         });
-    }, [attendanceData, chapterFilter, searchTopic, dateFilter, teacherFilter, subjectFilter, topicFilter, statusFilter]);
+    }, [attendanceData, chapterFilter, searchTopic, startDate, endDate, teacherFilter, subjectFilter, topicFilter, statusFilter]);
+
+    const daywiseData = React.useMemo(() => {
+        const groups = {};
+        filteredData.forEach(record => {
+            let dateKey = 'Unknown';
+            if (record.date) {
+                try {
+                    dateKey = new Date(record.date).toISOString().split('T')[0];
+                } catch {
+                    dateKey = String(record.date);
+                }
+            }
+            if (!groups[dateKey]) {
+                groups[dateKey] = {
+                    dateKey,
+                    records: [],
+                    present: 0,
+                    absent: 0,
+                    notMarked: 0,
+                };
+            }
+            groups[dateKey].records.push(record);
+            if (record.attendanceStatus === 'Present') groups[dateKey].present += 1;
+            else if (record.attendanceStatus === 'Absent') groups[dateKey].absent += 1;
+            else groups[dateKey].notMarked += 1;
+        });
+
+        return Object.values(groups)
+            .sort((a, b) => b.dateKey.localeCompare(a.dateKey))
+            .map(g => {
+                const marked = g.present + g.absent;
+                return {
+                    ...g,
+                    total: g.records.length,
+                    rate: marked > 0 ? ((g.present / marked) * 100).toFixed(1) : '0.0',
+                };
+            });
+    }, [filteredData]);
+
+    const handleExportAttendance = () => {
+        if (filteredData.length === 0) return;
+        const wb = XLSX.utils.book_new();
+        if (viewMode === 'daywise') {
+            const rows = daywiseData.map(d => ({
+                'Date': d.dateKey,
+                'Total Classes': d.total,
+                'Present': d.present,
+                'Absent': d.absent,
+                'Not Marked': d.notMarked,
+                'Attendance %': `${d.rate}%`,
+            }));
+            const ws = XLSX.utils.json_to_sheet(rows);
+            XLSX.utils.book_append_sheet(wb, ws, 'Daywise Attendance');
+        } else {
+            const rows = filteredData.map(r => ({
+                'Date': r.date ? new Date(r.date).toLocaleDateString('en-IN') : '',
+                'Class': safeStr(r.className),
+                'Subject': safeStr(r.subjectName) || safeStr(r.academicSubjectName),
+                'Teacher': safeStr(r.teacherName),
+                'Time': `${r.startTime || ''} - ${r.endTime || ''}`,
+                'Mode': safeStr(r.classMode),
+                'Attendance': safeStr(r.attendanceStatus) || 'Not Marked',
+                'Class Status': safeStr(r.status),
+                'Chapter': safeStr(r.chapterName),
+                'Topics': Array.isArray(r.topics) ? r.topics.map(safeStr).join(', ') : '',
+            }));
+            const ws = XLSX.utils.json_to_sheet(rows);
+            XLSX.utils.book_append_sheet(wb, ws, 'Attendance History');
+        }
+        const safeName = (studentName || admissionNumber || 'student').replace(/[^a-zA-Z0-9_-]/g, '_');
+        XLSX.writeFile(wb, `${safeName}_attendance_${viewMode}.xlsx`);
+    };
 
     const uniqueChapters = React.useMemo(() => {
         return [...new Set(attendanceData.map(r => safeStr(r.chapterName)).filter(Boolean))].sort();
@@ -148,11 +229,33 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
         );
     }
 
-    const attendanceRate = summary.totalClasses > 0 
-        ? ((summary.presentCount / (summary.presentCount + summary.absentCount)) * 100).toFixed(1) 
-        : 0;
-        
-    const notMarkedCount = Math.max(0, summary.totalClasses - (summary.presentCount + summary.absentCount));
+    const hasFilteredView = Boolean(
+        startDate || endDate || searchTopic || chapterFilter.length || teacherFilter.length || subjectFilter.length || topicFilter.length
+    );
+
+    const displayStats = React.useMemo(() => {
+        if (!hasFilteredView && summary.totalClasses) {
+            const marked = (summary.presentCount || 0) + (summary.absentCount || 0);
+            return {
+                totalClasses: summary.totalClasses,
+                presentCount: summary.presentCount || 0,
+                absentCount: summary.absentCount || 0,
+                notMarkedCount: Math.max(0, summary.totalClasses - marked),
+                attendanceRate: marked > 0 ? (((summary.presentCount || 0) / marked) * 100).toFixed(1) : 0,
+            };
+        }
+        const present = filteredData.filter(r => r.attendanceStatus === 'Present').length;
+        const absent = filteredData.filter(r => r.attendanceStatus === 'Absent').length;
+        const total = filteredData.length;
+        const marked = present + absent;
+        return {
+            totalClasses: total,
+            presentCount: present,
+            absentCount: absent,
+            notMarkedCount: Math.max(0, total - marked),
+            attendanceRate: marked > 0 ? ((present / marked) * 100).toFixed(1) : 0,
+        };
+    }, [hasFilteredView, summary, filteredData]);
 
     return (
         <div className="space-y-6">
@@ -160,34 +263,54 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
             <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
                 <div className={`p-4 rounded-[5px] border ${isDarkMode ? 'bg-white/5 border-white/5' : 'bg-slate-50 border-slate-200'}`}>
                     <p className="text-[9px] font-black uppercase tracking-widest opacity-40 mb-1">Total Classes</p>
-                    <p className={`text-2xl font-black ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{summary.totalClasses}</p>
+                    <p className={`text-2xl font-black ${isDarkMode ? 'text-white' : 'text-slate-900'}`}>{displayStats.totalClasses}</p>
                 </div>
                 <div className={`p-4 rounded-[5px] border ${isDarkMode ? 'bg-emerald-500/5 border-emerald-500/10' : 'bg-emerald-50 border-emerald-200'}`}>
                     <p className="text-[9px] font-black uppercase tracking-widest text-emerald-500 mb-1">Present</p>
-                    <p className="text-2xl font-black text-emerald-500">{summary.presentCount}</p>
+                    <p className="text-2xl font-black text-emerald-500">{displayStats.presentCount}</p>
                 </div>
                 <div className={`p-4 rounded-[5px] border ${isDarkMode ? 'bg-red-500/5 border-red-500/10' : 'bg-red-50 border-red-200'}`}>
                     <p className="text-[9px] font-black uppercase tracking-widest text-red-500 mb-1">Absent</p>
-                    <p className="text-2xl font-black text-red-500">{summary.absentCount}</p>
+                    <p className="text-2xl font-black text-red-500">{displayStats.absentCount}</p>
                 </div>
                 <div className={`p-4 rounded-[5px] border ${isDarkMode ? 'bg-yellow-500/5 border-yellow-500/10' : 'bg-yellow-50 border-yellow-200'}`}>
                     <p className="text-[9px] font-black uppercase tracking-widest text-yellow-500 mb-1">Not Marked</p>
-                    <p className="text-2xl font-black text-yellow-500">{notMarkedCount}</p>
+                    <p className="text-2xl font-black text-yellow-500">{displayStats.notMarkedCount}</p>
                 </div>
                 <div className={`p-4 rounded-[5px] border ${isDarkMode ? 'bg-orange-500/5 border-orange-500/10' : 'bg-orange-50 border-orange-200'}`}>
                     <p className="text-[9px] font-black uppercase tracking-widest text-orange-500 mb-1">Attendance Rate</p>
-                    <p className="text-2xl font-black text-orange-500">{attendanceRate}%</p>
+                    <p className="text-2xl font-black text-orange-500">{displayStats.attendanceRate}%</p>
                 </div>
             </div>
 
             {/* Attendance Table Controls */}
             <div className="flex flex-col gap-4">
-                <div className="flex flex-col md:flex-row items-center justify-between gap-4">
-                    <h3 className="text-xs font-black uppercase tracking-[0.2em] opacity-50 flex items-center gap-2">
-                        <Calendar size={14} className="text-orange-500" /> Attendance History ({filteredData.length} records)
-                    </h3>
-                    <div className="flex flex-col sm:flex-row items-center gap-2 w-full md:w-auto">
-                        <div className="relative w-full sm:w-64">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div className="flex flex-wrap items-center gap-3">
+                        <h3 className="text-xs font-black uppercase tracking-[0.2em] opacity-50 flex items-center gap-2">
+                            <Calendar size={14} className="text-orange-500" /> Attendance History ({filteredData.length} records)
+                        </h3>
+                        {/* View Mode Toggle: Daywise vs All Classes */}
+                        <div className={`inline-flex p-1 rounded-[5px] border ${isDarkMode ? 'bg-white/5 border-white/10' : 'bg-slate-100 border-slate-200'}`}>
+                            <button
+                                type="button"
+                                onClick={() => { setViewMode('daywise'); setCurrentPage(1); }}
+                                className={`px-3 py-1 rounded-[3px] text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all ${viewMode === 'daywise' ? 'bg-orange-500 text-white shadow-sm' : 'text-slate-500 hover:text-slate-700 dark:hover:text-white'}`}
+                            >
+                                <Layers size={12} /> Daywise ({daywiseData.length})
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => { setViewMode('all'); setCurrentPage(1); }}
+                                className={`px-3 py-1 rounded-[3px] text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 transition-all ${viewMode === 'all' ? 'bg-orange-500 text-white shadow-sm' : 'text-slate-500 hover:text-slate-700 dark:hover:text-white'}`}
+                            >
+                                <List size={12} /> All Classes
+                            </button>
+                        </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                        <div className="relative flex-1 sm:w-56 sm:flex-none">
                             <Search className={`absolute left-3 top-1/2 -translate-y-1/2 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`} size={14} />
                             <input
                                 type="text"
@@ -197,13 +320,44 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
                                 className={`w-full pl-9 pr-3 py-2 rounded-[5px] text-xs font-medium border transition-all focus:outline-none focus:ring-2 focus:ring-orange-500/50 ${isDarkMode ? 'bg-white/5 border-white/10 text-white placeholder-slate-500' : 'bg-white border-slate-200 text-slate-900 placeholder-slate-400'}`}
                             />
                         </div>
-                        <input
-                            type="date"
-                            value={dateFilter}
-                            onChange={(e) => { setDateFilter(e.target.value); setCurrentPage(1); setExpandedRow(null); }}
-                            className={`w-full sm:w-40 px-3 py-2 rounded-[5px] text-xs font-medium border transition-all focus:outline-none focus:ring-2 focus:ring-orange-500/50 cursor-pointer ${isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
-                            style={{ colorScheme: isDarkMode ? 'dark' : 'light' }}
-                        />
+                        {/* Date Range Inputs */}
+                        <div className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-black uppercase opacity-50">From</span>
+                            <input
+                                type="date"
+                                value={startDate}
+                                onChange={(e) => { setStartDate(e.target.value); setCurrentPage(1); setExpandedRow(null); }}
+                                className={`w-36 px-2.5 py-2 rounded-[5px] text-xs font-medium border transition-all focus:outline-none focus:ring-2 focus:ring-orange-500/50 cursor-pointer ${isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
+                                style={{ colorScheme: isDarkMode ? 'dark' : 'light' }}
+                            />
+                            <span className="text-[10px] font-black uppercase opacity-50">To</span>
+                            <input
+                                type="date"
+                                value={endDate}
+                                onChange={(e) => { setEndDate(e.target.value); setCurrentPage(1); setExpandedRow(null); }}
+                                className={`w-36 px-2.5 py-2 rounded-[5px] text-xs font-medium border transition-all focus:outline-none focus:ring-2 focus:ring-orange-500/50 cursor-pointer ${isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
+                                style={{ colorScheme: isDarkMode ? 'dark' : 'light' }}
+                            />
+                            {(startDate || endDate) && (
+                                <button
+                                    type="button"
+                                    onClick={() => { setStartDate(''); setEndDate(''); setCurrentPage(1); }}
+                                    title="Clear Date Range"
+                                    className={`p-2 rounded-[5px] border ${isDarkMode ? 'bg-white/5 border-white/10 text-slate-400 hover:text-white' : 'bg-white border-slate-200 text-slate-500 hover:text-slate-700'}`}
+                                >
+                                    <X size={14} />
+                                </button>
+                            )}
+                        </div>
+                        <button
+                            type="button"
+                            onClick={handleExportAttendance}
+                            disabled={filteredData.length === 0}
+                            className={`px-3.5 py-2 rounded-[5px] text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all disabled:opacity-40 disabled:cursor-not-allowed ${isDarkMode ? 'bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 border border-emerald-500/20' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'}`}
+                            title="Export to Excel"
+                        >
+                            <Download size={14} /> Export
+                        </button>
                     </div>
                 </div>
 
@@ -257,6 +411,81 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
                 </div>
             </div>
             
+            {viewMode === 'daywise' ? (
+                <div className={`overflow-x-auto border rounded-[5px] ${isDarkMode ? 'border-white/10' : 'border-slate-200'}`}>
+                    <table className="w-full text-sm text-left">
+                        <thead className={`font-bold uppercase text-[10px] tracking-widest ${isDarkMode ? 'bg-white/5 text-slate-400' : 'bg-slate-100 text-slate-500'}`}>
+                            <tr>
+                                <th className="px-4 py-3">Date</th>
+                                <th className="px-4 py-3 text-center">Total Classes</th>
+                                <th className="px-4 py-3 text-center">Present</th>
+                                <th className="px-4 py-3 text-center">Absent</th>
+                                <th className="px-4 py-3 text-center">Not Marked</th>
+                                <th className="px-4 py-3 text-center">Attendance %</th>
+                                <th className="px-4 py-3 text-center"></th>
+                            </tr>
+                        </thead>
+                        <tbody className={`divide-y ${isDarkMode ? 'divide-white/5' : 'divide-slate-200'}`}>
+                            {daywiseData.length === 0 ? (
+                                <tr>
+                                    <td colSpan="7" className="py-10 text-center text-slate-500">No daywise records found for the selected filters.</td>
+                                </tr>
+                            ) : daywiseData.map((day) => {
+                                const isExpanded = expandedDay === day.dateKey;
+                                const formattedDay = day.dateKey !== 'Unknown'
+                                    ? new Date(day.dateKey + 'T00:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })
+                                    : 'Unknown Date';
+                                return (
+                                    <React.Fragment key={day.dateKey}>
+                                        <tr
+                                            onClick={() => setExpandedDay(isExpanded ? null : day.dateKey)}
+                                            className={`transition-colors cursor-pointer ${isDarkMode ? 'hover:bg-white/[0.02]' : 'hover:bg-slate-50'}`}
+                                        >
+                                            <td className="px-4 py-3 font-bold whitespace-nowrap">{formattedDay}</td>
+                                            <td className="px-4 py-3 text-center font-black">{day.total}</td>
+                                            <td className="px-4 py-3 text-center font-black text-emerald-500">{day.present}</td>
+                                            <td className="px-4 py-3 text-center font-black text-red-500">{day.absent}</td>
+                                            <td className="px-4 py-3 text-center font-black text-yellow-500">{day.notMarked}</td>
+                                            <td className="px-4 py-3 text-center font-black text-orange-500">{day.rate}%</td>
+                                            <td className="px-4 py-3 text-center">
+                                                {isExpanded ? <ChevronUp size={14} className="opacity-40 inline" /> : <ChevronDown size={14} className="opacity-40 inline" />}
+                                            </td>
+                                        </tr>
+                                        {isExpanded && (
+                                            <tr className={isDarkMode ? 'bg-white/[0.02]' : 'bg-slate-50'}>
+                                                <td colSpan="7" className="px-6 py-4">
+                                                    <div className="space-y-2">
+                                                        {day.records.map((r, rIdx) => (
+                                                            <div key={rIdx} className={`flex flex-wrap items-center justify-between gap-3 p-3 rounded-[5px] border ${isDarkMode ? 'bg-[#10141D] border-white/5' : 'bg-white border-slate-200'}`}>
+                                                                <div className="flex flex-wrap items-center gap-3">
+                                                                    <span className="font-bold text-orange-500">{safeStr(r.subjectName) || safeStr(r.academicSubjectName) || 'N/A'}</span>
+                                                                    <span className="text-xs opacity-60">{safeStr(r.className) || 'N/A'}</span>
+                                                                    <span className="text-xs opacity-60">• {safeStr(r.teacherName) || 'N/A'}</span>
+                                                                    <span className="text-xs opacity-50">• {r.startTime || '-'} – {r.endTime || '-'}</span>
+                                                                </div>
+                                                                <span className={`px-2.5 py-1 rounded-full text-[9px] font-black uppercase tracking-widest ${
+                                                                    r.attendanceStatus === 'Present'
+                                                                        ? 'bg-emerald-500/10 text-emerald-500'
+                                                                        : r.attendanceStatus === 'Absent'
+                                                                            ? 'bg-red-500/10 text-red-500'
+                                                                            : 'bg-yellow-500/10 text-yellow-500'
+                                                                }`}>
+                                                                    {safeStr(r.attendanceStatus) || 'Not Marked'}
+                                                                </span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        )}
+                                    </React.Fragment>
+                                );
+                            })}
+                        </tbody>
+                    </table>
+                </div>
+            ) : (
+            <>
             <div className={`overflow-x-auto border rounded-[5px] ${isDarkMode ? 'border-white/10' : 'border-slate-200'}`}>
                 <table className="w-full text-sm text-left">
                     <thead className={`font-bold uppercase text-[10px] tracking-widest ${isDarkMode ? 'bg-white/5 text-slate-400' : 'bg-slate-100 text-slate-500'}`}>
@@ -472,6 +701,8 @@ const StudentAttendanceTab = ({ admissionNumber, isDarkMode }) => {
                     </div>
                 );
             })()}
+            </>
+            )}
         </div>
     );
 };

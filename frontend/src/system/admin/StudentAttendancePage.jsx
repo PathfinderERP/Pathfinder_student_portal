@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import {
-    Database, AlertCircle, MapPin, Mail, Power, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Eye, Search, Filter, X, RotateCcw, Calendar, Clock
+    Database, AlertCircle, MapPin, Mail, Power, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Eye, Search, Filter, X, RotateCcw, Calendar, Clock, Download
 } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import StudentAttendanceTab from './StudentAttendanceTab';
@@ -43,6 +44,7 @@ const StudentAttendancePage = () => {
         examTag: [],
         batch: []
     });
+    const [dateRange, setDateRange] = useState({ startDate: '', endDate: '' });
     const [showFilters, setShowFilters] = useState(false);
     const [filteredStudents, setFilteredStudents] = useState([]);
 
@@ -136,11 +138,21 @@ const StudentAttendancePage = () => {
                 return filters.batch.includes(batch);
             });
         }
+        if (dateRange.startDate || dateRange.endDate) {
+            result = result.filter(std => {
+                const rawDate = std.admissionDate || std.createdAt || std.student?.createdAt;
+                if (!rawDate) return true; // Keep if student record has no date field; dateRange still applies to StudentAttendanceTab
+                const dStr = new Date(rawDate).toISOString().split('T')[0];
+                if (dateRange.startDate && dStr < dateRange.startDate) return false;
+                if (dateRange.endDate && dStr > dateRange.endDate) return false;
+                return true;
+            });
+        }
 
         setFilteredStudents(result);
         setCurrentPage(1);
         setTotalPages(Math.ceil(result.length / itemsPerPage));
-    }, [searchQuery, filters, allStudents, itemsPerPage]);
+    }, [searchQuery, filters, dateRange, allStudents, itemsPerPage]);
 
     // Get unique values for filter dropdowns
     const uniqueCentres = [...new Set(allStudents.map(std => safeStr(std.centre)).filter(Boolean))].sort();
@@ -153,9 +165,32 @@ const StudentAttendancePage = () => {
     const clearFilters = () => {
         setSearchQuery('');
         setFilters({ centre: [], course: [], status: [], className: [], examTag: [], batch: [] });
+        setDateRange({ startDate: '', endDate: '' });
     };
 
-    const hasActiveFilters = searchQuery || Object.values(filters).some(val => val.length > 0);
+    const hasActiveFilters = searchQuery || dateRange.startDate || dateRange.endDate || Object.values(filters).some(val => val.length > 0);
+
+    const handleExportStudents = () => {
+        if (filteredStudents.length === 0) return;
+        const rows = filteredStudents.map((std, idx) => ({
+            '#': idx + 1,
+            'Student Name': std.student?.studentsDetails?.[0]?.studentName || std.studentName || 'Anonymous Student',
+            'Admission #': std.admissionNumber || '',
+            'Email': std.student?.studentsDetails?.[0]?.studentEmail || '',
+            'Mobile': std.student?.studentsDetails?.[0]?.mobileNum || '',
+            'Centre': safeStr(std.centre),
+            'Class': safeStr(std.class) || std.student?.studentsDetails?.[0]?.className || '',
+            'Course': safeStr(std.course?.courseName),
+            'Exam Tag': safeStr(std.examTag) || safeStr(std.course?.examTag),
+            'Batch / Session': safeStr(std.batch) || safeStr(std.academicSession),
+            'Status': safeStr(std.admissionStatus) || 'PENDING',
+        }));
+        const ws = XLSX.utils.json_to_sheet(rows);
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Student Attendance');
+        const dateSuffix = new Date().toISOString().split('T')[0];
+        XLSX.writeFile(wb, `student_attendance_list_${dateSuffix}.xlsx`);
+    };
 
     const paginatedStudents = filteredStudents.slice(
         (currentPage - 1) * itemsPerPage,
@@ -245,7 +280,13 @@ const StudentAttendancePage = () => {
 
                 {/* Attendance data */}
                 <div className={`p-8 rounded-[5px] border ${isDarkMode ? 'bg-[#10141D] border-white/5' : 'bg-white border-slate-200'}`}>
-                    <StudentAttendanceTab admissionNumber={selectedStudent.admissionNumber} isDarkMode={isDarkMode} />
+                    <StudentAttendanceTab
+                        admissionNumber={selectedStudent.admissionNumber}
+                        studentName={selectedStudent.student?.studentsDetails?.[0]?.studentName || selectedStudent.studentName || ''}
+                        initialStartDate={dateRange.startDate}
+                        initialEndDate={dateRange.endDate}
+                        isDarkMode={isDarkMode}
+                    />
                 </div>
             </div>
         );
@@ -343,13 +384,21 @@ const StudentAttendancePage = () => {
                             )}
                         </div>
                         <button
+                            onClick={handleExportStudents}
+                            disabled={filteredStudents.length === 0}
+                            className={`px-5 py-3 rounded-[5px] text-sm font-black uppercase tracking-wider transition-all hover:scale-105 active:scale-95 flex items-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed ${isDarkMode ? 'bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 border border-emerald-500/20' : 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100 border border-emerald-200'}`}
+                            title="Export filtered students to Excel"
+                        >
+                            <Download size={16} /> Export
+                        </button>
+                        <button
                             onClick={() => setShowFilters(!showFilters)}
                             className={`px-6 py-3 rounded-[5px] text-sm font-black uppercase tracking-wider transition-all hover:scale-105 active:scale-95 flex items-center gap-2 ${showFilters ? 'bg-orange-500 text-white shadow-lg shadow-orange-500/30' : isDarkMode ? 'bg-white/5 text-white hover:bg-white/10 border border-white/10' : 'bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200'}`}
                         >
                             <Filter size={16} /> Filters
                             {hasActiveFilters && !showFilters && (
                                 <span className="ml-1 px-2 py-0.5 bg-white/20 rounded-full text-[10px]">
-                                    {(searchQuery ? 1 : 0) + Object.values(filters).filter(val => val.length > 0).length}
+                                    {(searchQuery ? 1 : 0) + (dateRange.startDate || dateRange.endDate ? 1 : 0) + Object.values(filters).filter(val => val.length > 0).length}
                                 </span>
                             )}
                         </button>
@@ -430,6 +479,41 @@ const StudentAttendancePage = () => {
                                         isDarkMode={isDarkMode}
                                     />
                                 </div>
+                            </div>
+
+                            {/* Date Range Filter */}
+                            <div className={`pt-4 border-t grid grid-cols-1 md:grid-cols-3 gap-4 items-end ${isDarkMode ? 'border-white/10' : 'border-slate-200'}`}>
+                                <div>
+                                    <label className={`block text-xs font-bold mb-2 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>From Date</label>
+                                    <input
+                                        type="date"
+                                        value={dateRange.startDate}
+                                        onChange={(e) => setDateRange(prev => ({ ...prev, startDate: e.target.value }))}
+                                        style={{ colorScheme: isDarkMode ? 'dark' : 'light' }}
+                                        className={`w-full px-3 py-2 rounded-[5px] text-xs font-bold border transition-all focus:outline-none focus:ring-2 focus:ring-orange-500/50 cursor-pointer ${isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
+                                    />
+                                </div>
+                                <div>
+                                    <label className={`block text-xs font-bold mb-2 ${isDarkMode ? 'text-slate-400' : 'text-slate-600'}`}>To Date</label>
+                                    <input
+                                        type="date"
+                                        value={dateRange.endDate}
+                                        onChange={(e) => setDateRange(prev => ({ ...prev, endDate: e.target.value }))}
+                                        style={{ colorScheme: isDarkMode ? 'dark' : 'light' }}
+                                        className={`w-full px-3 py-2 rounded-[5px] text-xs font-bold border transition-all focus:outline-none focus:ring-2 focus:ring-orange-500/50 cursor-pointer ${isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
+                                    />
+                                </div>
+                                {(dateRange.startDate || dateRange.endDate) && (
+                                    <div>
+                                        <button
+                                            type="button"
+                                            onClick={() => setDateRange({ startDate: '', endDate: '' })}
+                                            className={`px-4 py-2 rounded-[5px] text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 ${isDarkMode ? 'bg-white/5 text-slate-300 hover:bg-white/10' : 'bg-slate-200 text-slate-700 hover:bg-slate-300'}`}
+                                        >
+                                            <X size={14} /> Clear Dates
+                                        </button>
+                                    </div>
+                                )}
                             </div>
 
                             {hasActiveFilters && (
