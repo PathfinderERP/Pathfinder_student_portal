@@ -40,7 +40,13 @@ const StartExamModal = ({ isOpen, onClose, onConfirm, test, isDarkMode }) => {
         try {
             await onConfirm(code);
         } catch (err) {
-            setError(err.response?.data?.error || 'Invalid Access Code');
+            const msg =
+                err.response?.data?.error ||
+                err.response?.data?.detail ||
+                (err.response?.status >= 500 ? `Server error (${err.response.status}) while verifying code. Please try again.` : null) ||
+                (!err.response ? (err.message || 'Network error while verifying code.') : null) ||
+                'Invalid Access Code';
+            setError(msg);
             // Shake effect or clear? 
             // setCode(''); // Optional: clear on error
         } finally {
