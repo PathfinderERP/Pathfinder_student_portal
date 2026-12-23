@@ -17,10 +17,14 @@ const StartExamModal = ({ isOpen, onClose, onConfirm, test, isDarkMode }) => {
         }
     };
 
-    // Auto-focus the hidden input
+    // Reset state and auto-focus the hidden input when modal opens
     useEffect(() => {
-        if (isOpen && inputRef.current) {
-            inputRef.current.focus();
+        if (isOpen) {
+            setCode('');
+            setError('');
+            if (inputRef.current) {
+                inputRef.current.focus();
+            }
         }
     }, [isOpen]);
 
@@ -36,7 +40,13 @@ const StartExamModal = ({ isOpen, onClose, onConfirm, test, isDarkMode }) => {
         try {
             await onConfirm(code);
         } catch (err) {
-            setError(err.response?.data?.error || 'Invalid Access Code');
+            const msg =
+                err.response?.data?.error ||
+                err.response?.data?.detail ||
+                (err.response?.status >= 500 ? `Server error (${err.response.status}) while verifying code. Please try again.` : null) ||
+                (!err.response ? (err.message || 'Network error while verifying code.') : null) ||
+                'Invalid Access Code';
+            setError(msg);
             // Shake effect or clear? 
             // setCode(''); // Optional: clear on error
         } finally {
