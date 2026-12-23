@@ -4437,12 +4437,17 @@ class TestViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Student centre information not found. Please contact admin.'}, status=status.HTTP_400_BAD_REQUEST)
             
         from django.db.models import Q
-        # Resolve allotment based on either code or name for robustness (prefer active allotments)
-        allotment = None
+        # Resolve centre first to avoid slow/flaky Djongo JOINs on centre__code / centre__name
+        from centres.models import Centre
+        centre = None
         if c_code:
-            allotment = TestCentreAllotment.objects.filter(test=test, centre__code__iexact=str(c_code).strip()).order_by('-is_active', '-id').first()
-        if not allotment and c_name:
-            allotment = TestCentreAllotment.objects.filter(test=test, centre__name__iexact=str(c_name).strip()).order_by('-is_active', '-id').first()
+            centre = Centre.objects.filter(code__iexact=str(c_code).strip()).first()
+        if not centre and c_name:
+            centre = Centre.objects.filter(name__iexact=str(c_name).strip()).first()
+
+        allotment = None
+        if centre:
+            allotment = TestCentreAllotment.objects.filter(test=test, centre=centre).order_by('-is_active', '-id').first()
         
         if not allotment:
             return Response({'error': 'Test is not allotted to your centre.'}, status=status.HTTP_403_FORBIDDEN)
