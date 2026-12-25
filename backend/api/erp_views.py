@@ -119,18 +119,23 @@ def get_student_lookup_index(force_refresh=False, block=True):
     print(f"[ERP] O(1) Indexing {len(bulk_cache)} records for high-performance lookup...")
     idx = {}
     centre_idx = {}  # centre name (UPPER) -> set of dedupe ids
-    # Helper to check if record has sections
-    def has_sects(r):
-        sa = (r or {}).get('sectionAllotment', {}) or {}
-        return bool(sa.get('examSection') or sa.get('studySection'))
+    # Helper to rank ERP records so ACTIVE & populated records always beat INACTIVE/DEACTIVE ones
+    def _record_priority(r):
+        if not r:
+            return (-1, -1, -1)
+        status_str = str(r.get('admissionStatus') or '').strip().upper()
+        is_active = 1 if status_str == 'ACTIVE' else 0
+        sa = r.get('sectionAllotment', {}) or {}
+        has_sections = 1 if (sa.get('examSection') or sa.get('studySection')) else 0
+        has_populated_meta = 1 if (isinstance(r.get('examTag'), dict) and isinstance(r.get('class'), dict)) else 0
+        return (is_active, has_sections, has_populated_meta)
 
     for record in bulk_cache:
         # Index by Admission Number (Normalizes to Upper/Strip)
         adm_no = str(record.get('admissionNumber') or '').strip().upper()
         if adm_no:
             key = f"adm_{adm_no}"
-            # Overwrite only if the existing one has no sections and the new one does
-            if key not in idx or (not has_sects(idx[key]) and has_sects(record)):
+            if key not in idx or _record_priority(record) > _record_priority(idx[key]):
                 idx[key] = record
 
         # Index by Student Emails (Normalizes to Lower/Strip)
@@ -143,8 +148,7 @@ def get_student_lookup_index(force_refresh=False, block=True):
                 if not em:
                     em = email
                 key = f"email_{email}"
-                # Overwrite only if the existing one has no sections and the new one does
-                if key not in idx or (not has_sects(idx[key]) and has_sects(record)):
+                if key not in idx or _record_priority(record) > _record_priority(idx[key]):
                     idx[key] = record
 
         # Centre-keyed reverse index (stored under a SEPARATE cache key so existing
@@ -267,29 +271,35 @@ def _perform_background_erp_sync(user_id, search_email, student_cache_key, force
         resp = requests.get(f"{erp_url}/api/admission?studentEmail={search_email}", 
                             headers={"Authorization": f"Bearer {admin_token}"}, timeout=60)
         
+        def _pick_best_email_match(candidates):
+            best = None
+            best_score = (-1, -1)
+            for cand in candidates:
+                student_obj = (cand or {}).get('student') or {}
+                details = student_obj.get('studentsDetails', [])
+                if any(d and str(d.get('studentEmail') or '').strip().lower() == search_email for d in details):
+                    is_active = 1 if str((cand or {}).get('admissionStatus') or '').strip().upper() == 'ACTIVE' else 0
+                    has_meta = 1 if isinstance((cand or {}).get('examTag'), dict) else 0
+                    score = (is_active, has_meta)
+                    if best is None or score > best_score:
+                        best = cand
+                        best_score = score
+            return best
+
         target_record = None
         if resp.status_code == 200:
             data = resp.json()
-            # ... replication of verification logic from view ...
-            if isinstance(data, list) and len(data) > 0: potential_record = data[0]
-            elif isinstance(data, dict): potential_record = data.get('student') or data
-            else: potential_record = None
-            
-            if potential_record:
-                # Basic verification (same as in main view)
-                student_obj = potential_record.get('student') or {}
-                details = student_obj.get('studentsDetails', [])
-                if any(d and str(d.get('studentEmail') or '').strip().lower() == search_email for d in details):
-                    target_record = potential_record
+            if isinstance(data, list) and len(data) > 0:
+                target_record = _pick_best_email_match(data)
+            elif isinstance(data, dict):
+                potential_record = data.get('student') or data
+                if potential_record:
+                    target_record = _pick_best_email_match([potential_record])
         
         # 2. Fallback to Global Sync if target not found
         if not target_record:
             all_students = _fetch_all_students_erp(force_refresh=force_refresh)
-            for admission in all_students:
-                details = (admission.get('student') or {}).get('studentsDetails', [])
-                if any(d and str(d.get('studentEmail') or '').strip().lower() == search_email for d in details):
-                    target_record = admission
-                    break
+            target_record = _pick_best_email_match(all_students)
         
         if target_record:
             _sync_user_to_erp(user, target_record)
