@@ -81,6 +81,177 @@ def _score_multi_choice(received_answer, options, correct_marks, negative_marks,
     return earned, neg
 
 
+def _get_ordered_test_questions(test):
+    """Return (sections, ordered_questions) respecting section priority and question_order."""
+    sections = list(
+        Section.objects.filter(test=test)
+        .select_related('partial_mark_rule')
+        .prefetch_related('questions')
+        .order_by('priority')
+    )
+    questions = []
+    for section in sections:
+        seen = set()
+        order_list = section.question_order or []
+        order_map = {str(oid): i for i, oid in enumerate(order_list)}
+        sec_qs = []
+        for q in section.questions.all():
+            if str(q.pk) not in seen:
+                seen.add(str(q.pk))
+                sec_qs.append(q)
+        sec_qs.sort(key=lambda q: order_map.get(str(q.pk), 999999))
+        questions.extend(sec_qs)
+    return sections, questions
+
+
+def _map_omr_raw_to_responses(questions, row_dict):
+    """Map f001/f002... OMR column values to {str(q.pk): {'answer': ...}} responses."""
+    normalized_row = {str(k).strip().lower(): v for k, v in (row_dict or {}).items()}
+    responses = {}
+    for i, q in enumerate(questions):
+        col_name = f"f{i+1:03d}"
+        if col_name not in normalized_row:
+            continue
+        ans_val = normalized_row[col_name]
+        if ans_val is None:
+            continue
+        ans_str = str(ans_val).strip().upper()
+        if ans_str in ('NAN', '<NA>', 'NAT', 'NONE', '', 'NULL'):
+            continue
+        options = q.question_options or []
+        ans_list = []
+        for char in ans_str:
+            if 'A' <= char <= 'Z':
+                idx = ord(char) - ord('A')
+                if 0 <= idx < len(options):
+                    ans_list.append(str(options[idx].get('id', '')))
+            elif '1' <= char <= '9':
+                idx = int(char) - 1
+                if 0 <= idx < len(options):
+                    ans_list.append(str(options[idx].get('id', '')))
+        if ans_list:
+            if q.question_type == 'SINGLE_CHOICE':
+                responses[str(q.pk)] = {'answer': ans_list[0]}
+            else:
+                responses[str(q.pk)] = {'answer': ans_list}
+    return responses
+
+
+def _build_scoring_context(sections):
+    """Build question metadata map and per-section question lists for scoring."""
+    q_map = {}
+    section_questions_map = {}
+    for sec in sections:
+        sec_questions = list(sec.questions.all())
+        section_questions_map[sec.pk] = sec_questions
+        for q in sec_questions:
+            qid = str(q.pk)
+            if qid not in q_map:
+                q_map[qid] = {
+                    'correct': float(sec.correct_marks or 0),
+                    'negative': float(sec.negative_marks or 0),
+                    'is_wrong': getattr(q, 'is_wrong', False),
+                    'type': q.question_type or 'SINGLE_CHOICE',
+                    'correct_options': [str(opt['id']) for opt in (q.question_options or []) if opt.get('isCorrect')],
+                    'answer_from': float(q.answer_from) if getattr(q, 'answer_from', None) is not None else None,
+                    'answer_to': float(q.answer_to) if getattr(q, 'answer_to', None) is not None else None,
+                    'options': q.question_options or [],
+                    'partial_mark_rule': sec.partial_mark_rule,
+                }
+    return q_map, section_questions_map
+
+
+def _evaluate_submission_score(sections, section_questions_map, q_map, responses, grace_qs=None):
+    """Evaluate total score and section_stats for a normalized responses dict."""
+    keys = ['a', 'b', 'c', 'd', 'e', 'f']
+    grace_set = {str(g) for g in (grace_qs or [])}
+    total_score = 0.0
+    sec_stats_list = []
+
+    for sec in sections:
+        sec_earned = 0.0
+        sec_neg = 0.0
+        sec_total = 0.0
+        seen = set()
+        sec_questions = section_questions_map.get(sec.pk, [])
+
+        for q in sec_questions:
+            qid = str(q.pk)
+            if qid in seen:
+                continue
+            seen.add(qid)
+
+            qi = q_map.get(qid, {})
+            c_marks = qi.get('correct', 0)
+            n_marks = qi.get('negative', 0)
+            sec_total += c_marks
+
+            res_obj = responses.get(qid)
+            if res_obj is None:
+                try:
+                    res_obj = responses.get(int(qid))
+                except Exception:
+                    pass
+            ans = res_obj.get('answer') if isinstance(res_obj, dict) else res_obj
+
+            if ans in (None, '', [], {}):
+                continue
+
+            if qid in grace_set:
+                sec_earned += c_marks
+                continue
+
+            earned = 0.0
+            neg = 0.0
+            q_type = qi.get('type', 'SINGLE_CHOICE')
+
+            if q_type == 'SINGLE_CHOICE':
+                ans_str = str(ans).strip().lower()
+                is_correct = False
+                for oi, opt in enumerate(qi.get('options', [])):
+                    opt_id = str(opt.get('id', '')).lower()
+                    opt_label = keys[oi] if oi < len(keys) else None
+                    if ans_str == opt_id or (opt_label and ans_str == opt_label):
+                        if opt.get('isCorrect'):
+                            is_correct = True
+                        break
+                if is_correct:
+                    earned = c_marks
+                else:
+                    neg = n_marks
+            elif q_type == 'MULTI_CHOICE':
+                earned, neg = _score_multi_choice(
+                    ans,
+                    qi.get('options', []),
+                    c_marks,
+                    n_marks,
+                    qi.get('partial_mark_rule'),
+                )
+            elif q_type in ('NUMERICAL', 'INTEGER_TYPE'):
+                try:
+                    val = float(ans)
+                    if qi.get('answer_from') is not None and qi.get('answer_to') is not None:
+                        if qi['answer_from'] <= val <= qi['answer_to']:
+                            earned = c_marks
+                        else:
+                            neg = n_marks
+                except Exception:
+                    neg = n_marks
+
+            sec_earned += earned
+            sec_neg += neg
+
+        sec_net = sec_earned - sec_neg
+        total_score += sec_net
+        sec_stats_list.append({
+            'name': sec.name,
+            'marks': round(sec_net, 2),
+            'total': round(sec_total, 2),
+        })
+
+    return round(total_score, 2), sec_stats_list
+
+
 def invalidate_my_results_cache():
     from django.core.cache import cache
     try:
@@ -2108,18 +2279,7 @@ class TestViewSet(viewsets.ModelViewSet):
                 return student, None
 
             if is_omr_raw:
-                questions = []
-                for section in test.sections.prefetch_related('questions').order_by('priority'):
-                    seen = set()
-                    order_list = section.question_order or []
-                    order_map = {str(oid): i for i, oid in enumerate(order_list)}
-                    sec_qs = []
-                    for q in section.questions.all():
-                        if str(q.pk) not in seen:
-                            seen.add(str(q.pk))
-                            sec_qs.append(q)
-                    sec_qs.sort(key=lambda q: order_map.get(str(q.pk), 999999))
-                    questions.extend(sec_qs)
+                _, questions = _get_ordered_test_questions(test)
 
                 for index, row in df.iterrows():
                     row_num = index + 2
@@ -2146,28 +2306,7 @@ class TestViewSet(viewsets.ModelViewSet):
                         failed_rows.append({'original_enrollment': enroll_raw, 'raw_data': raw_data, 'sheet_type': 'raw', 'row_num': row_num})
                         continue
 
-                    responses = {}
-                    for i, q in enumerate(questions):
-                        col_name = f"f{i+1:03d}"
-                        if col_name in df.columns:
-                            ans_val = row[col_name]
-                            if pd.isna(ans_val): continue
-                            ans_str = str(ans_val).strip().upper()
-                            if ans_str in ('NAN', 'NONE', '', 'NULL'): continue
-                            options = q.question_options or []
-                            ans_list = []
-                            for char in ans_str:
-                                if 'A' <= char <= 'Z':
-                                    idx = ord(char) - ord('A')
-                                    if 0 <= idx < len(options): ans_list.append(str(options[idx].get('id', '')))
-                                elif '1' <= char <= '9':
-                                    idx = int(char) - 1
-                                    if 0 <= idx < len(options): ans_list.append(str(options[idx].get('id', '')))
-                            if ans_list:
-                                if q.question_type == 'SINGLE_CHOICE':
-                                    responses[str(q.pk)] = {'answer': ans_list[0]}
-                                else:
-                                    responses[str(q.pk)] = {'answer': ans_list}
+                    responses = _map_omr_raw_to_responses(questions, row.to_dict())
 
                     validated_rows.append({'student': student, 'responses': responses})
 
@@ -2328,7 +2467,7 @@ class TestViewSet(viewsets.ModelViewSet):
         """
         Retry resolving failed OMR records with corrected enrollment numbers.
         Body: [{"id": "<record_id>", "corrected_enrollment": "PATH3615009"}, ...]
-        Matched records → create TestSubmission + delete OMRFailedRecord.
+        Matched records → convert raw OMR to question responses, score, create/update TestSubmission, and delete OMRFailedRecord.
         Still-unmatched → update original_enrollment to the corrected value and keep in DB.
         Returns: { resolved_count, still_failed: [{id, original_enrollment, raw_data, sheet_type}] }
         """
@@ -2336,6 +2475,7 @@ class TestViewSet(viewsets.ModelViewSet):
         from api.models import CustomUser
         from api.erp_views import get_student_lookup_index
         from api.db_utils import get_db
+        from django.core.cache import cache
         from bson import ObjectId
 
         test = self.get_object()
@@ -2347,41 +2487,81 @@ class TestViewSet(viewsets.ModelViewSet):
         if db is None:
             return Response({'error': 'Database connection failed'}, status=500)
 
-        erp_index = get_student_lookup_index()
-        
+        erp_index = get_student_lookup_index(force_refresh=False, block=False) or {}
+        sections, ordered_questions = _get_ordered_test_questions(test)
+        q_map, section_questions_map = _build_scoring_context(sections)
+
+        # Match the test's active grace list if results were already generated
+        grace_qs = []
+        if test.is_completed:
+            try:
+                t_pk = ObjectId(test.pk)
+            except Exception:
+                t_pk = test.pk
+            existing_gen_sub = db['tests_testsubmission'].find_one(
+                {'test_id': t_pk, 'is_finalized': True, 'grace_applied_questions': {'$exists': True}},
+                {'grace_applied_questions': 1}
+            )
+            if existing_gen_sub is not None:
+                grace_qs = [str(g) for g in (existing_gen_sub.get('grace_applied_questions') or [])]
+            else:
+                grace_qs = [qid for qid, qi in q_map.items() if qi.get('is_wrong')]
+
         resolved_count = 0
+        resolved_users = []
         still_failed = []
 
         for correction in corrections:
             rec_id = correction.get('id')
-            new_enroll = correction.get('corrected_enrollment', '').strip().upper()
-            if not rec_id or not new_enroll:
+            raw_enroll = str(correction.get('corrected_enrollment') or '').strip()
+            if not rec_id or not raw_enroll:
                 continue
-            
+
+            new_enroll = raw_enroll.upper()
+            if new_enroll.endswith('.0'):
+                new_enroll = new_enroll[:-2]
+
+            candidates = [new_enroll]
+            if new_enroll.isdigit():
+                candidates.append(f"PATH{new_enroll}")
+
             try:
                 record = db['tests_omrfailedrecord'].find_one({'_id': ObjectId(rec_id)})
             except Exception:
                 record = None
-                
+
             if not record:
                 continue
-                
+
             raw_data = record.get('raw_data')
             if isinstance(raw_data, str):
-                import json
                 try:
                     raw_data = json.loads(raw_data)
-                except:
-                    pass
+                except Exception:
+                    raw_data = {}
+            if not isinstance(raw_data, dict):
+                raw_data = {}
 
-            # 1. Lookup user in DB
-            user = CustomUser.objects.filter(
-                Q(admission_number__iexact=new_enroll) | Q(username__iexact=new_enroll)
-            ).first()
+            # 1. Lookup user in DB (separate queries to avoid Djongo OR compiler issues)
+            user = None
+            for cand in candidates:
+                user = (
+                    CustomUser.objects.filter(admission_number__iexact=cand).first()
+                    or CustomUser.objects.filter(username__iexact=cand).first()
+                    or CustomUser.objects.filter(email__iexact=cand).first()
+                )
+                if user:
+                    break
 
             # 2. ERP Sync logic if not found
             if not user:
-                erp_record = erp_index.get(f"adm_{new_enroll}")
+                erp_record = None
+                matched_cand = new_enroll
+                for cand in candidates:
+                    erp_record = erp_index.get(f"adm_{cand}") or erp_index.get(f"email_{cand.lower()}")
+                    if erp_record:
+                        matched_cand = cand
+                        break
                 if erp_record:
                     try:
                         student_obj = erp_record.get('student') or {}
@@ -2390,45 +2570,116 @@ class TestViewSet(viewsets.ModelViewSet):
                         first_name = "Student"
                         last_name = ""
                         if details_list and isinstance(details_list, list) and len(details_list) > 0:
-                            email = details_list[0].get('studentEmail', '')
+                            email = (details_list[0].get('studentEmail') or '').strip()
                             name = details_list[0].get('studentName', '')
                             if name:
                                 parts = name.strip().split(' ')
                                 first_name = parts[0]
                                 last_name = ' '.join(parts[1:]) if len(parts) > 1 else ''
-                        user = CustomUser.objects.create(
-                            username=email or new_enroll, email=email, admission_number=new_enroll,
-                            user_type='student', first_name=first_name, last_name=last_name
-                        )
+                        adm_no = str(erp_record.get('admissionNumber') or matched_cand).strip().upper()
+                        if email:
+                            user = (
+                                CustomUser.objects.filter(username__iexact=email).first()
+                                or CustomUser.objects.filter(email__iexact=email).first()
+                            )
+                        if not user:
+                            user = CustomUser.objects.create(
+                                username=email or adm_no, email=email, admission_number=adm_no,
+                                user_type='student', first_name=first_name, last_name=last_name
+                            )
                     except Exception as e:
                         print(f"Auto-sync failed for {new_enroll} during retry: {e}")
 
             if user:
-                # 3. Create or update submission
-                TestSubmission.objects.update_or_create(
-                    test=test,
-                    student=user,
-                    defaults={
-                        'submission_type': 'OMR_EXCEL',
-                        'responses': raw_data if record.get('sheet_type') == 'raw' else None,
-                        'score': raw_data.get('score', 0) if record.get('sheet_type') == 'score' else 0,
-                        'is_finalized': True,
-                    }
-                )
+                sheet_type = record.get('sheet_type')
+                if sheet_type == 'raw':
+                    responses = _map_omr_raw_to_responses(ordered_questions, raw_data)
+                    if sections:
+                        total_score, sec_stats_list = _evaluate_submission_score(
+                            sections, section_questions_map, q_map, responses, grace_qs=grace_qs
+                        )
+                    else:
+                        total_score, sec_stats_list = 0.0, []
+                else:
+                    responses = {}
+                    try:
+                        total_score = round(float(raw_data.get('score', 0) or 0), 2)
+                    except (TypeError, ValueError):
+                        total_score = 0.0
+                    sec_stats_list = []
+
+                # 3. Create or update submission (Djongo-safe update + create fallback)
+                upd_data = {
+                    'submission_type': 'OMR_EXCEL',
+                    'responses': responses,
+                    'score': total_score,
+                    'is_finalized': True,
+                }
+                updated = TestSubmission.objects.filter(test=test, student=user).update(**upd_data)
+                if not updated:
+                    try:
+                        TestSubmission.objects.create(test=test, student=user, **upd_data)
+                    except Exception:
+                        TestSubmission.objects.filter(test=test, student=user).update(**upd_data)
+
+                # Persist computed section_stats & grace info in MongoDB
+                try:
+                    mongo_test_ids = [test.pk]
+                    try:
+                        mongo_test_ids.append(ObjectId(test.pk))
+                    except Exception:
+                        pass
+                    mongo_user_ids = [user.pk]
+                    try:
+                        mongo_user_ids.append(ObjectId(user.pk))
+                    except Exception:
+                        pass
+                    try:
+                        mongo_user_ids.append(int(user.pk))
+                    except Exception:
+                        pass
+                    set_fields = {'score': total_score}
+                    if sheet_type == 'raw' and sec_stats_list:
+                        set_fields['section_stats'] = sec_stats_list
+                    if test.is_completed:
+                        set_fields['grace_applied_questions'] = grace_qs
+                        set_fields['result_generated_at'] = timezone.now()
+                    db['tests_testsubmission'].update_one(
+                        {'test_id': {'$in': mongo_test_ids}, 'student_id': {'$in': mongo_user_ids}},
+                        {'$set': set_fields},
+                        upsert=False,
+                    )
+                except Exception as _me:
+                    print(f"[retry_failed_omr] Mongo metadata update warning: {_me}")
+
                 db['tests_omrfailedrecord'].delete_one({'_id': ObjectId(rec_id)})
                 resolved_count += 1
+                resolved_users.append(user)
             else:
                 # 4. Still unmatched -> update the record with the new enrollment number
+                stored_enroll = candidates[-1] if new_enroll.isdigit() else new_enroll
                 db['tests_omrfailedrecord'].update_one(
                     {'_id': ObjectId(rec_id)},
-                    {'$set': {'original_enrollment': new_enroll}}
+                    {'$set': {'original_enrollment': stored_enroll}}
                 )
                 still_failed.append({
                     'id': str(rec_id),
-                    'original_enrollment': new_enroll,
+                    'original_enrollment': stored_enroll,
                     'raw_data': record.get('raw_data'),
                     'sheet_type': record.get('sheet_type'),
                 })
+
+        if resolved_count > 0:
+            cache.delete('admin_test_list')
+            invalidate_my_results_cache()
+            self.__class__._local_cache = {}
+            for u in resolved_users:
+                enrollment = u.admission_number or u.username
+                if enrollment:
+                    cache.delete(f"student_perf_{test.pk}_{enrollment}")
+                    cache.delete(f"student_perf_{test.pk}_{enrollment.upper()}")
+                    cache.delete(f"student_perf_{test.pk}_{enrollment.lower()}")
+                cache.delete(f"swot_data_{u.pk}")
 
         return Response({
             'resolved_count': resolved_count,
@@ -3133,8 +3384,12 @@ class TestViewSet(viewsets.ModelViewSet):
                 total_positive += sec_earned
                 total_negative += sec_neg
 
-            total_recalculated = round(total_positive - total_negative, 2)
-            accuracy = (total_correct / total_attempted * 100) if total_attempted > 0 else 0
+            if sub.get('submission_type') == 'OMR_EXCEL' and not responses:
+                total_recalculated = round(float(sub.get('score') or 0.0), 2)
+                accuracy = 0.0
+            else:
+                total_recalculated = round(total_positive - total_negative, 2)
+                accuracy = (total_correct / total_attempted * 100) if total_attempted > 0 else 0
             
             ts = int(sub.get('time_spent', 0))
             h = ts // 3600
@@ -3209,25 +3464,7 @@ class TestViewSet(viewsets.ModelViewSet):
         from sections.models import Section
         sections = list(Section.objects.filter(test=test).select_related('partial_mark_rule').prefetch_related('questions').order_by('priority'))
 
-        q_map = {}
-        section_questions_map = {}
-        for sec in sections:
-            sec_questions = list(sec.questions.all())
-            section_questions_map[sec.pk] = sec_questions
-            for q in sec_questions:
-                qid = str(q.pk)
-                if qid not in q_map:
-                    q_map[qid] = {
-                        'correct': float(sec.correct_marks or 0),
-                        'negative': float(sec.negative_marks or 0),
-                        'is_wrong': getattr(q, 'is_wrong', False),
-                        'type': q.question_type or 'SINGLE_CHOICE',
-                        'correct_options': [str(opt['id']) for opt in (q.question_options or []) if opt.get('isCorrect')],
-                        'answer_from': float(q.answer_from) if getattr(q, 'answer_from', None) is not None else None,
-                        'answer_to': float(q.answer_to) if getattr(q, 'answer_to', None) is not None else None,
-                        'options': q.question_options or [],
-                        'partial_mark_rule': sec.partial_mark_rule,
-                    }
+        q_map, section_questions_map = _build_scoring_context(sections)
 
         # Collect which question IDs have grace marks at time of generation
         wrong_question_ids = [qid for qid, qi in q_map.items() if qi.get('is_wrong')]
@@ -3250,7 +3487,6 @@ class TestViewSet(viewsets.ModelViewSet):
                 'grace_questions': len(wrong_question_ids)
             })
 
-        keys = ['a', 'b', 'c', 'd', 'e', 'f']
         processed = 0
         errors = 0
 
@@ -3262,89 +3498,24 @@ class TestViewSet(viewsets.ModelViewSet):
                     except: raw_res = {}
                 responses = raw_res if isinstance(raw_res, dict) else {}
 
-                total_score = 0.0
-                sec_stats_list = []
+                if sub.get('submission_type') == 'OMR_EXCEL' and not responses:
+                    # Preserve score-only OMR Excel uploads instead of resetting score to 0
+                    db['tests_testsubmission'].update_one(
+                        {'_id': sub['_id']},
+                        {'$set': {'result_generated_at': timezone.now()}}
+                    )
+                    processed += 1
+                    continue
 
-                for sec in sections:
-                    sec_earned = 0.0
-                    sec_neg = 0.0
-                    sec_total = 0.0
-                    seen = set()
-                    sec_questions = section_questions_map.get(sec.pk, [])
-
-                    for q in sec_questions:
-                        qid = str(q.pk)
-                        if qid in seen: continue
-                        seen.add(qid)
-
-                        qi = q_map.get(qid, {})
-                        c_marks = qi.get('correct', 0)
-                        n_marks = qi.get('negative', 0)
-                        sec_total += c_marks
-
-                        res_obj = responses.get(qid)
-                        if res_obj is None:
-                            try: res_obj = responses.get(int(qid))
-                            except: pass
-                        ans = res_obj.get('answer') if isinstance(res_obj, dict) else res_obj
-
-                        if ans in (None, '', [], {}): continue
-
-                        # GRACE MARKS: questions marked wrong at generation time
-                        if qi.get('is_wrong'):
-                            sec_earned += c_marks
-                            continue
-
-                        # Normal scoring
-                        earned = 0.0
-                        neg = 0.0
-                        q_type = qi.get('type', 'SINGLE_CHOICE')
-
-                        if q_type == 'SINGLE_CHOICE':
-                            ans_str = str(ans).strip().lower()
-                            is_correct = False
-                            for oi, opt in enumerate(qi.get('options', [])):
-                                opt_id = str(opt.get('id', ''))
-                                opt_label = keys[oi] if oi < len(keys) else None
-                                if ans_str == opt_id or (opt_label and ans_str == opt_label):
-                                    if opt.get('isCorrect'): is_correct = True
-                                    break
-                            if not is_correct:
-                                pass
-                            if is_correct: earned = c_marks
-                            else: neg = n_marks
-                        elif q_type == 'MULTI_CHOICE':
-                            earned, neg = _score_multi_choice(
-                                ans,
-                                qi.get('options', []),
-                                c_marks,
-                                n_marks,
-                                qi.get('partial_mark_rule'),
-                            )
-                        elif q_type in ('NUMERICAL', 'INTEGER_TYPE'):
-                            try:
-                                val = float(ans)
-                                if qi.get('answer_from') is not None and qi.get('answer_to') is not None:
-                                    if qi['answer_from'] <= val <= qi['answer_to']: earned = c_marks
-                                    else: neg = n_marks
-                            except: neg = n_marks
-
-                        sec_earned += earned
-                        sec_neg += neg
-
-                    sec_net = sec_earned - sec_neg
-                    total_score += sec_net
-                    sec_stats_list.append({
-                        'name': sec.name,
-                        'marks': round(sec_net, 2),
-                        'total': round(sec_total, 2),
-                    })
+                total_score, sec_stats_list = _evaluate_submission_score(
+                    sections, section_questions_map, q_map, responses, grace_qs=wrong_question_ids
+                )
 
                 # Persist updated score + section_stats + grace info to MongoDB
                 db['tests_testsubmission'].update_one(
                     {'_id': sub['_id']},
                     {'$set': {
-                        'score': round(total_score, 2),
+                        'score': total_score,
                         'section_stats': sec_stats_list,
                         'grace_applied_questions': wrong_question_ids,
                         'result_generated_at': timezone.now()
@@ -4011,7 +4182,10 @@ class TestViewSet(viewsets.ModelViewSet):
                 })
 
         # 5. Compute aggregates
-        total_score = round(total_positive - total_negative, 2)
+        if sub_doc.get('submission_type') == 'OMR_EXCEL' and not responses:
+            total_score = round(float(sub_doc.get('score') or 0.0), 2)
+        else:
+            total_score = round(total_positive - total_negative, 2)
         total_max = sum(s['total_max_marks'] for s in sections_meta)
         percentage = round((total_score / total_max * 100), 2) if total_max > 0 else 0
         total_attempted = total_correct + total_partial + total_incorrect
@@ -4545,7 +4719,7 @@ class TestViewSet(viewsets.ModelViewSet):
                 ans_str = str(received_answer).strip().lower()
                 keys = ['a', 'b', 'c', 'd', 'e', 'f']
                 for oi, opt in enumerate(q_obj.question_options or []):
-                    opt_id = str(opt.get('id', ''))
+                    opt_id = str(opt.get('id', '')).lower()
                     opt_label = keys[oi] if oi < len(keys) else None
                     if ans_str == opt_id or (opt_label and ans_str == opt_label):
                         if opt.get('isCorrect'): is_correct = True
